@@ -9,6 +9,17 @@
     height: 100%;
   }
 
+  /*
+   * Without this, native controls (select/option, checkbox, range) render
+   * with the OS light theme — white dropdown options, white checkbox fill —
+   * regardless of our own dark Tailwind classes. This tells the browser
+   * itself to theme its native chrome dark; explicit bg/text classes on
+   * <select>/<option> below cover the rest.
+   */
+  :root {
+    color-scheme: dark;
+  }
+
   body {
     background:
       radial-gradient(900px 600px at 50% 15%, rgba(110, 168, 255, 0.1), transparent 60%),
