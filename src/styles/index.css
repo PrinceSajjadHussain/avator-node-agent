@@ -1,0 +1,191 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background:
+      radial-gradient(900px 600px at 50% 15%, rgba(110, 168, 255, 0.1), transparent 60%),
+      radial-gradient(1000px 500px at 50% 100%, rgba(110, 168, 255, 0.07), transparent 60%),
+      theme("colors.void.DEFAULT");
+  }
+
+  ::selection {
+    background: rgba(110, 168, 255, 0.35);
+    color: #fff;
+  }
+
+  *:focus-visible {
+    outline: 2px solid theme("colors.cyan.bright");
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+}
+
+@layer components {
+  /* Full-viewport film-grain overlay */
+  .fx-grain {
+    position: fixed;
+    inset: -50%;
+    z-index: 90;
+    pointer-events: none;
+    opacity: 0.03;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>");
+    @apply animate-grain;
+  }
+
+  /* Perspective grid on the main background */
+  .fx-ambient-grid {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 55%;
+    background-image:
+      linear-gradient(rgba(110, 168, 255, 0.16) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(110, 168, 255, 0.16) 1px, transparent 1px);
+    background-size: 42px 42px;
+    transform: perspective(400px) rotateX(62deg);
+    transform-origin: bottom;
+    mask-image: linear-gradient(to top, black, transparent 85%);
+    -webkit-mask-image: linear-gradient(to top, black, transparent 85%);
+    opacity: 0.5;
+    pointer-events: none;
+  }
+
+  .fx-ambient-particles {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      radial-gradient(1.5px 1.5px at 12% 22%, rgba(169, 204, 255, 0.7), transparent),
+      radial-gradient(1.5px 1.5px at 82% 15%, rgba(169, 204, 255, 0.55), transparent),
+      radial-gradient(1.5px 1.5px at 65% 68%, rgba(169, 204, 255, 0.6), transparent),
+      radial-gradient(1.5px 1.5px at 25% 78%, rgba(169, 204, 255, 0.45), transparent),
+      radial-gradient(1.5px 1.5px at 90% 55%, rgba(169, 204, 255, 0.5), transparent),
+      radial-gradient(1.5px 1.5px at 40% 40%, rgba(169, 204, 255, 0.4), transparent);
+    @apply animate-particle-drift;
+  }
+
+  /* Smaller perspective grid under the avatar stage */
+  .fx-stage-grid {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 42%;
+    z-index: 1;
+    background-image:
+      linear-gradient(rgba(110, 168, 255, 0.2) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(110, 168, 255, 0.2) 1px, transparent 1px);
+    background-size: 18px 18px;
+    transform: perspective(200px) rotateX(60deg);
+    transform-origin: bottom;
+    mask-image: linear-gradient(to top, black, transparent);
+    -webkit-mask-image: linear-gradient(to top, black, transparent);
+    opacity: 0.55;
+    pointer-events: none;
+  }
+
+  .fx-scanline {
+    position: absolute;
+    left: 6%;
+    right: 6%;
+    height: 2px;
+    z-index: 3;
+    background: linear-gradient(90deg, transparent, theme("colors.cyan.bright"), transparent);
+    box-shadow:
+      0 0 10px theme("colors.cyan.bright"),
+      0 0 18px rgba(110, 168, 255, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    @apply animate-scan;
+  }
+  .fx-scanline[data-state="listening"] {
+    background: linear-gradient(90deg, transparent, theme("colors.listening"), transparent);
+    box-shadow: 0 0 10px theme("colors.listening");
+  }
+  .fx-scanline[data-state="thinking"] {
+    background: linear-gradient(90deg, transparent, theme("colors.thinking"), transparent);
+    box-shadow: 0 0 10px theme("colors.thinking");
+    animation-duration: 1.6s;
+  }
+
+  .fx-pedestal-glow {
+    position: absolute;
+    left: 50%;
+    bottom: -6%;
+    transform: translateX(-50%);
+    width: 70%;
+    height: 24%;
+    background: radial-gradient(ellipse at center, rgba(110, 168, 255, 0.5), transparent 70%);
+    filter: blur(8px);
+    opacity: 0.6;
+    pointer-events: none;
+    transition:
+      opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1),
+      background 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .fx-pedestal-glow[data-state="listening"] {
+    background: radial-gradient(ellipse at center, rgba(57, 224, 200, 0.6), transparent 70%);
+    opacity: 0.85;
+  }
+  .fx-pedestal-glow[data-state="thinking"] {
+    background: radial-gradient(ellipse at center, rgba(185, 139, 255, 0.6), transparent 70%);
+    opacity: 0.85;
+  }
+  .fx-pedestal-glow[data-state="speaking"] {
+    opacity: 0.95;
+  }
+
+  /* Loading skeleton shimmer for the avatar GLB download */
+  .fx-skeleton {
+    background: linear-gradient(
+      100deg,
+      rgba(255, 255, 255, 0.03) 30%,
+      rgba(110, 168, 255, 0.12) 50%,
+      rgba(255, 255, 255, 0.03) 70%
+    );
+    background-size: 200% 100%;
+    @apply animate-skeleton-shimmer;
+  }
+
+  /* Mic level meter ring — radius driven by a CSS var set from the AnalyserNode, no re-renders */
+  .fx-mic-level {
+    --level: 0;
+    box-shadow: 0 0 0 calc(2px + var(--level) * 16px) rgba(57, 224, 200, calc(0.15 + var(--level) * 0.35));
+    transition: box-shadow 70ms linear;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-grain,
+  .fx-scanline,
+  .fx-ambient-particles,
+  .animate-mic-pulse,
+  .animate-dot-breathe {
+    animation: none !important;
+  }
+  .fx-scanline {
+    opacity: 0.4 !important;
+    top: 50% !important;
+  }
+}
+
+/* App-level reduced-motion toggle (independent of OS setting) */
+[data-reduced-motion="true"] .fx-grain,
+[data-reduced-motion="true"] .fx-scanline,
+[data-reduced-motion="true"] .fx-ambient-particles,
+[data-reduced-motion="true"] .animate-mic-pulse,
+[data-reduced-motion="true"] .animate-dot-breathe,
+[data-reduced-motion="true"] * {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
