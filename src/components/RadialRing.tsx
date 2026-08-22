@@ -49,11 +49,6 @@ function midDeg(start: number, end: number) {
   if (span <= 0) span += 360;
   return start + span / 2;
 }
-function arcLength(startDeg: number, endDeg: number) {
-  let span = endDeg - startDeg;
-  if (span <= 0) span += 360;
-  return span;
-}
 
 export function RadialRing({ isOpen, expandedSegment, onSegmentClick, onClose, dockProgress = 0 }: RadialRingProps) {
   const [hovered, setHovered] = useState<string | null>(null);
@@ -85,7 +80,6 @@ export function RadialRing({ isOpen, expandedSegment, onSegmentClick, onClose, d
   const orbitY = CY + R * Math.sin(toRad(orbitAngle));
 
   // Compute the arc path on the ring's stroke center (R) for the traveling light
-  const travelD = useMemo(() => describeArc(CX, CY, R, 0, 359.99), []);
 
   const arcPaths = useMemo(
     () => SEGMENTS.map((seg) => ({
@@ -159,26 +153,26 @@ export function RadialRing({ isOpen, expandedSegment, onSegmentClick, onClose, d
                   opacity={isActive ? 0.9 : 0.5}
                   style={{ transition: "opacity 0.25s ease" }}
                 />
-                {/* Glow layer (wider, softer) */}
-                {isActive && (
+                {/* Glow layer (wider, softer) — shown on hover, and stronger while expanded */}
+                {(isActive || isExpanded) && (
                   <path
                     d={seg.d}
                     fill="none"
                     stroke="var(--aera-border-strong)"
-                    strokeWidth={STROKE_W + 4}
+                    strokeWidth={isExpanded ? STROKE_W + 8 : STROKE_W + 4}
                     strokeLinecap="round"
                     filter="url(#rg-soft-glow)"
-                    style={{ pointerEvents: "none" }}
+                    style={{ pointerEvents: "none", transition: "stroke-width 0.3s cubic-bezier(.16,1,.3,1)" }}
                   />
                 )}
                 {/* Main arc stroke */}
                 <path
                   d={seg.d}
                   fill="none"
-                  stroke={isActive ? "rgb(var(--aera-ink))" : "var(--aera-border-strong)"}
-                  strokeWidth={isActive ? STROKE_W + 1 : STROKE_W}
+                  stroke={isExpanded ? "rgb(var(--aera-ink))" : isActive ? "rgb(var(--aera-ink))" : "var(--aera-border-strong)"}
+                  strokeWidth={isExpanded ? STROKE_W + 2 : isActive ? STROKE_W + 1 : STROKE_W}
                   strokeLinecap="round"
-                  filter={isActive ? "url(#rg-glow)" : undefined}
+                  filter={isActive || isExpanded ? "url(#rg-glow)" : undefined}
                   style={{
                     cursor: "pointer",
                     transition: "stroke 0.25s ease, stroke-width 0.25s ease",

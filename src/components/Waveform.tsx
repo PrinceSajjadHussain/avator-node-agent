@@ -39,7 +39,7 @@ export function Waveform({
 
       if (isActive && analyser) {
         dataArray = new Uint8Array(analyser.frequencyBinCount);
-        analyser.getByteTimeDomainData(dataArray);
+        analyser.getByteTimeDomainData(dataArray as Uint8Array<ArrayBuffer>);
       }
 
       ctx.beginPath();
@@ -75,14 +75,13 @@ export function Waveform({
           const prevX = (i - 1) * sliceWidth;
           const prevY =
             centerY +
-            (((dataArray
+            (dataArray
               ? ((dataArray[Math.floor(((i - 1) / 64) * dataArray.length)] ?? 128) - 128) / 128
               : Math.sin(elapsed * 0.001 * 1.2 + (i - 1) * 0.15) * 0.02 +
                 Math.sin(elapsed * 0.001 * 2.7 + (i - 1) * 0.08) * 0.015 +
-                Math.sin(elapsed * 0.001 * 0.6 + (i - 1) * 0.3) * 0.01
-            ) ?? 0) *
-            centerY *
-            0.85);
+                Math.sin(elapsed * 0.001 * 0.6 + (i - 1) * 0.3) * 0.01) *
+              centerY *
+              0.85;
 
           const cpX = (prevX + x) / 2;
           ctx.bezierCurveTo(cpX, prevY, cpX, y, x, y);

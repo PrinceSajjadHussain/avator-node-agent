@@ -31,6 +31,7 @@ interface SettingsPanelProps {
   voiceEngine: VoiceEngine;
   onVoiceEngineChange: (engine: VoiceEngine) => void;
   sttLang: SttLang;
+  onSttLangChange: (lang: SttLang) => void;
   appearance: AvatarAppearance;
   onAppearanceChange: (a: AvatarAppearance) => void;
   micMode: MicMode;
@@ -103,6 +104,7 @@ export function SettingsPanel({
   voiceEngine,
   onVoiceEngineChange,
   sttLang,
+  onSttLangChange,
   appearance,
   onAppearanceChange,
   micMode,
@@ -349,8 +351,38 @@ export function SettingsPanel({
             </p>
           </GlassCard>
 
+          {/* Card 2.5: Language */}
+          <GlassCard title="Language">
+            <label className="block">
+              <span className="mb-1.5 block text-[0.65rem] uppercase tracking-widest text-ink-faint">
+                Speech &amp; recognition language
+              </span>
+              <select
+                value={sttLang}
+                onChange={(e) => onSttLangChange(e.target.value as SttLang)}
+                className="w-full rounded-xl border border-border bg-ink/[0.04] px-3 py-2 text-sm text-ink"
+              >
+                {STT_LANGS.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {STT_LANGS.find((l) => l.code === sttLang)?.note ? (
+              <p className="mt-1.5 text-[0.6rem] leading-relaxed text-ink-faint">
+                {STT_LANGS.find((l) => l.code === sttLang)?.note}
+              </p>
+            ) : null}
+          </GlassCard>
+
           {/* Card 3: Voice Engine */}
           <GlassCard title="Voice Engine">
+            {neuralVoice ? (
+              <p className="-mt-1 text-[0.6rem] uppercase tracking-widest text-listening">Neural voice active</p>
+            ) : (
+              <p className="-mt-1 text-[0.6rem] uppercase tracking-widest text-ink-faint">Browser voice (no neural TTS)</p>
+            )}
             <div className="grid grid-cols-3 gap-1.5">
               {(Object.keys(VOICE_ENGINE_META) as VoiceEngine[]).map((engine) => (
                 <button
@@ -630,16 +662,22 @@ function KokoroVoiceSelect({
         const females = langVoices.female;
         const males = langVoices.male;
         if (!females.length && !males.length) return null;
+        // Voices matching the avatar's current gender are listed first, with
+        // a marker — `gender` was previously accepted but never applied here.
+        const primary = gender === "male" ? males : females;
+        const secondary = gender === "male" ? females : males;
+        const primaryLabel = gender === "male" ? "male" : "female";
+        const secondaryLabel = gender === "male" ? "female" : "male";
         return (
           <optgroup key={lang} label={`${lang} — Kokoro`}>
-            {females.map((v) => (
+            {primary.map((v) => (
               <option key={v} value={v} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
-                {v} (female)
+                {v} ({primaryLabel}, matches avatar)
               </option>
             ))}
-            {males.map((v) => (
+            {secondary.map((v) => (
               <option key={v} value={v} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
-                {v} (male)
+                {v} ({secondaryLabel})
               </option>
             ))}
           </optgroup>

@@ -208,8 +208,10 @@ export async function handleTts(req, res) {
   const languageCode = (body.voice && typeof body.voice.languageCode === "string" && body.voice.languageCode) || "en-US";
   const requestedVoice = body.voice && typeof body.voice.name === "string" ? body.voice.name : "";
   const audioConfig = body.audioConfig && typeof body.audioConfig === "object" ? body.audioConfig : {};
-  // Client can request a specific engine: "kokoro" | "edge" | "auto" (default: auto)
-  const engine = body.engine || "auto";
+  // Client can request a specific engine: "kokoro" | "edge" | "auto" (default: auto).
+  // TalkingHead's built-in speakText() can't send custom body fields, so it's
+  // called as /api/tts?engine=... from talkingHeadAvatar.ts — accept both.
+  const engine = body.engine || req.query.engine || "auto";
 
   if (!ssml.trim()) {
     return res.status(400).json({ error: "input.ssml is required" });

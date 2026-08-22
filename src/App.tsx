@@ -37,7 +37,6 @@ import {
   isCustomAvatarId,
   parsePttKey,
   PTT_KEYS,
-  STT_LANGS,
 } from "./types";
 
 const LANG_KEY = "aera_lang_v1";
@@ -503,6 +502,7 @@ export default function App() {
       }
 
       chat.logTurn("agent", reply);
+      setStreamingText(""); // clear immediately — reply is now in history, avoid rendering it twice while TTS finishes
       setSuggestions(result.suggestions ?? []);
       patchTimelineText("avatar-voice", reply);
       try {
@@ -510,7 +510,6 @@ export default function App() {
       } catch {
         /* aborted mid-speech */
       }
-      setStreamingText("");
       if (speechStreamRef.current === stream) {
         speechStreamRef.current = null;
         setWidgetState((prev) =>
@@ -601,7 +600,7 @@ export default function App() {
   const handleLevelRef = useRef<(level: number) => void>(() => {});
   handleLevelRef.current = handleLevel;
 
-  const { meterRef, start: startMeter, stop: stopMeter, vadState } = useAudioLevel({
+  const { start: startMeter, stop: stopMeter, vadState } = useAudioLevel({
     onLevel: (level) => handleLevelRef.current(level),
     noiseGate: settings.noiseGate,
   });
@@ -613,13 +612,15 @@ export default function App() {
 
   const handleToggleRecording = useCallback(async () => {
     if (isRecording) {
+      const savedDuration = recordingDuration;
       await downloadRecording();
-      setToast("Recording saved");
+      const secs = Math.max(1, Math.round(savedDuration / 1000));
+      setToast(`Recording saved (${secs}s)`);
     } else {
       await startRecording();
       setToast("Recording started");
     }
-  }, [isRecording, startRecording, downloadRecording]);
+  }, [isRecording, recordingDuration, startRecording, downloadRecording]);
 
   // ---- mic meter ----
   useEffect(() => {
@@ -758,6 +759,9 @@ export default function App() {
         case "toggle-mute":
           toggleMute();
           break;
+        case "toggle-recording":
+          void handleToggleRecording();
+          break;
         case "switch-persona-companion":
           setSettings((s) => ({ ...s, persona: "companion" as PersonaId }));
           break;
@@ -788,7 +792,7 @@ export default function App() {
           break;
       }
     },
-    [commandPalette, toggleMic, toggleMute, toggleDock, toggleRadial, chat, addNotification, setTheme]
+    [commandPalette, toggleMic, toggleMute, toggleDock, toggleRadial, chat, addNotification, setTheme, handleToggleRecording]
   );
 
   // ---- keyboard shortcuts ----
@@ -1084,6 +1088,7 @@ export default function App() {
           neuralVoice: voiceEngine !== "browser",
         }))}
         sttLang={sttLang}
+        onSttLangChange={setSttLang}
         appearance={appearance}
         onAppearanceChange={setAppearance}
         micMode={settings.micMode}

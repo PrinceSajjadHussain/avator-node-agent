@@ -219,6 +219,11 @@ export async function createRealAvatar(
 
   const head = new TalkingHead(container, {
     ttsEndpoint: "/api/tts",
+    // NOTE: TalkingHead (met4citizen) only ships an English viseme-mapping
+    // module. Kokoro's Hindi voice (hi-IN) plays back correctly, but mouth
+    // shapes are approximated from English visemes — there is no Hindi
+    // lipsync module upstream to swap in. This is a hard library limitation,
+    // not a config bug; flagging it here so it isn't mistaken for one later.
     lipsyncModules: ["en"],
     lipsyncLang: "en",
     cameraView: "mid",
@@ -395,6 +400,17 @@ export async function createRealAvatar(
   function remoteSpeechOptions(text: string, lang: SttLang, mood: Emotion | null | undefined, rate?: number) {
     const prefs = getPrefs();
     const gender = prefs.gender ?? prefs.avatar?.gender ?? null;
+    // TalkingHead's speakText() builds its own request body and has no way to
+    // pass a custom "engine" field, so the chosen engine (Kokoro/Edge/Browser)
+    // is encoded on the endpoint URL itself and re-applied before every
+    // utterance — otherwise the server always falls back to its own default
+    // ("auto" → try Kokoro first) and the Settings toggle has no effect.
+    const engine = prefs.voiceEngine && prefs.voiceEngine !== "browser" ? prefs.voiceEngine : "auto";
+    try {
+      (head as unknown as { ttsEndpoint?: string }).ttsEndpoint = `/api/tts?engine=${engine}`;
+    } catch {
+      /* library internals may change; endpoint just stays on its default */
+    }
     return {
       ttsLang: lang,
       ttsVoice: resolveTtsVoice(lang, gender, prefs.voiceEngine),

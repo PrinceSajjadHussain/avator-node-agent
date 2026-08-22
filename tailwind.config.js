@@ -21,6 +21,14 @@ export default {
           faint: "rgb(var(--aera-ink) / var(--aera-ink-faint-o))",
         },
         accent: "#ffffff",
+        // Referenced throughout ChatPanel/CommandPalette (bg-cyan, text-cyan-bright,
+        // border-cyan/40, etc.) but was never registered here — every one of those
+        // classes compiled to nothing, which is why the send button, chat bubbles,
+        // and status text were invisible in light theme (no color = white-on-white).
+        cyan: {
+          DEFAULT: "#3fa9ff",
+          bright: "#7ec4ff",
+        },
         listening: "#e6faf4",
         thinking: "#f1ecff",
         speaking: "#eaf2ff",

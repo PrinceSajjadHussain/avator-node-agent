@@ -58,6 +58,7 @@ export function useAudioLevel(options: UseAudioLevelOptions = {}): UseAudioLevel
     }
     audioCtxRef.current = null;
     meterRef.current?.style.setProperty("--level", "0");
+    document.documentElement.style.setProperty("--mic-level", "0");
     vadStateRef.current = "silence";
     setVadState("silence");
   }, []);
@@ -172,6 +173,7 @@ export function useAudioLevel(options: UseAudioLevelOptions = {}): UseAudioLevel
         }
 
         meterRef.current?.style.setProperty("--level", level.toFixed(3));
+        document.documentElement.style.setProperty("--mic-level", level.toFixed(3));
         onLevelRef.current?.(level);
         rafRef.current = requestAnimationFrame(tick);
       };

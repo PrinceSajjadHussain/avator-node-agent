@@ -94,16 +94,29 @@ export async function probeTts(force = false): Promise<boolean> {
   return probeCache === true;
 }
 
-/** Check if the Kokoro sidecar is reachable. */
+let kokoroProbeCache: boolean | null = null;
+let kokoroProbeCheckedAt = 0;
+
+/** Check if the Kokoro sidecar is reachable. Cached briefly like probeTts, so
+ * frequent status checks (e.g. on every settings render) don't hammer the
+ * server — pass force=true to bypass the cache and check right now. */
 export async function probeKokoro(force = false): Promise<boolean> {
+  if (!force && kokoroProbeCache !== null && Date.now() - kokoroProbeCheckedAt < 10000) {
+    return kokoroProbeCache;
+  }
   try {
     const res = await fetch("/api/status");
-    if (!res.ok) return false;
-    const data = (await res.json()) as { kokoro?: boolean };
-    return Boolean(data.kokoro);
+    if (!res.ok) {
+      kokoroProbeCache = false;
+    } else {
+      const data = (await res.json()) as { kokoro?: boolean };
+      kokoroProbeCache = Boolean(data.kokoro);
+    }
   } catch {
-    return false;
+    kokoroProbeCache = false;
   }
+  kokoroProbeCheckedAt = Date.now();
+  return kokoroProbeCache;
 }
 
 // ---------------------------------------------------------------------------
@@ -120,7 +133,7 @@ export async function fetchTtsAudio(
   lang: SttLang,
   gender: AvatarGender | null | undefined,
   rate: number,
-  engine: VoiceEngine = "auto"
+  engine: VoiceEngine | "auto" = "auto"
 ): Promise<{ url: string; durationMs: number }> {
   let data: { audioContent?: string; duration?: number; engine?: string };
 
