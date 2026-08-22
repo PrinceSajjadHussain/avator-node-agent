@@ -250,7 +250,7 @@ export function ChatPanel({
               type="button"
               onClick={onClose}
               aria-label="Close chat"
-              className="grid h-7 w-7 place-items-center rounded-full text-ink-dim transition-colors hover:bg-white/10 hover:text-ink"
+              className="grid h-7 w-7 place-items-center rounded-full text-ink-dim transition-colors hover:bg-ink/10 hover:text-ink"
             >
               ✕
             </button>
@@ -308,7 +308,7 @@ export function ChatPanel({
                       className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
                         turn.role === "user"
                           ? "rounded-br-sm bg-cyan/15 text-ink"
-                          : "rounded-bl-sm bg-white/[0.06] text-ink-dim"
+                          : "rounded-bl-sm bg-ink/[0.06] text-ink-dim"
                       }`}
                     >
                       <span
@@ -326,7 +326,7 @@ export function ChatPanel({
 
               {isThinking && !showStreaming && (
                 <div className="flex animate-fade-in justify-start">
-                  <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-sm bg-white/[0.06] px-4 py-3">
+                  <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-sm bg-ink/[0.06] px-4 py-3">
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan" />
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan [animation-delay:150ms]" />
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan [animation-delay:300ms]" />
@@ -339,7 +339,7 @@ export function ChatPanel({
 
               {showStreaming && (
                 <div className="flex animate-fade-in justify-start">
-                  <div className="max-w-[85%] rounded-2xl rounded-bl-sm bg-white/[0.06] px-3.5 py-2.5 text-sm leading-relaxed text-ink-dim">
+                  <div className="max-w-[85%] rounded-2xl rounded-bl-sm bg-ink/[0.06] px-3.5 py-2.5 text-sm leading-relaxed text-ink-dim">
                     <span className="mb-0.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
                       Agent
                     </span>
@@ -382,7 +382,7 @@ export function ChatPanel({
               type="button"
               onClick={() => setAttachedImage(null)}
               aria-label="Remove image"
-              className="grid h-6 w-6 place-items-center rounded-full text-ink-faint transition-colors hover:bg-white/10 hover:text-ink"
+              className="grid h-6 w-6 place-items-center rounded-full text-ink-faint transition-colors hover:bg-ink/10 hover:text-ink"
             >
               ✕
             </button>
@@ -463,7 +463,7 @@ export function ChatPanel({
             }}
             placeholder="Type a message…"
             autoComplete="off"
-            className="min-w-0 flex-1 rounded-full border border-line bg-white/[0.04] px-3.5 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cyan/50"
+            className="min-w-0 flex-1 rounded-full border border-line bg-ink/[0.04] px-3.5 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cyan/50"
           />
           <button
             type="button"

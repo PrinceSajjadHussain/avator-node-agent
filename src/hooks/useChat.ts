@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatTurn, Emotion, PersonaId } from "../types";
 
 const HISTORY_KEY = "aera_chat_history_v1";
@@ -47,6 +47,8 @@ export interface ChatApiResult {
 
 export interface SendMessageOptions {
   persona?: PersonaId;
+  /** Custom system prompt — overrides the built-in persona if provided. */
+  customPrompt?: string;
   /** Optional image as a data URL — routed to a vision-capable model. */
   image?: string;
   /** Called as text streams in: (fullTextSoFar, deltaSinceLastCall). */
@@ -67,6 +69,12 @@ function cleanReplyTags(text: string): string {
   return text.replace(SUGGEST_LINE_RE, "").replace(MOOD_TAG_RE, "");
 }
 
+function buildWsUrl(): string {
+  const host = window.location.hostname;
+  const port = window.location.port || "3001";
+  return `ws://${host}:${port}/ws/chat`;
+}
+
 /**
  * Handles session id, streaming POST /api/chat (SSE), a localStorage
  * transcript, and seeding the server session from saved history so
@@ -78,9 +86,47 @@ export function useChat(): UseChatResult {
   const historyRef = useRef(history);
   historyRef.current = history;
 
+  // ─── WebSocket state ─────────────────────────────────────────────────────
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wsConnectedRef = useRef(false);
+
+  const connectWs = useCallback(() => {
+    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    try {
+      const ws = new WebSocket(buildWsUrl());
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        wsConnectedRef.current = true;
+      };
+
+      ws.onclose = () => {
+        wsConnectedRef.current = false;
+        wsRef.current = null;
+        reconnectTimerRef.current = setTimeout(() => connectWs(), 3000);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    } catch {
+      reconnectTimerRef.current = setTimeout(() => connectWs(), 3000);
+    }
+  }, []);
+
+  useEffect(() => {
+    connectWs();
+    return () => {
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      wsRef.current?.close();
+    };
+  }, [connectWs]);
+
   const logTurn = useCallback((role: ChatTurn["role"], text: string) => {
     if (!text) return;
-    // model error text must never reach the transcript (belt & suspenders)
     if (role === "agent" && MODEL_ERROR_TEXT_RE.test(text)) return;
     setHistory((prev) => {
       const next = [...prev, { role, text, ts: Date.now() }];
@@ -96,12 +142,9 @@ export function useChat(): UseChatResult {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId: sessionIdRef.current }),
-    }).catch(() => {
-      /* server may be down — the next /api/chat call will surface it */
-    });
+    }).catch(() => {});
   }, []);
 
-  /** Rebuild the server-side session from locally persisted history. */
   const initSession = useCallback(async () => {
     const turns = historyRef.current;
     if (!turns.length) return;
@@ -114,13 +157,12 @@ export function useChat(): UseChatResult {
           history: turns.map(({ role, text }) => ({ role: role === "user" ? "user" : "model", text })),
         }),
       });
-    } catch {
-      /* server may be down — chat will surface it */
-    }
+    } catch {}
   }, []);
 
-  const sendMessage = useCallback(
-    async (message: string, opts: SendMessageOptions = {}): Promise<ChatApiResult> => {
+  // ─── SSE fallback (kept for when WS is unavailable) ──────────────────────
+  const sendViaSSE = useCallback(
+    async (message: string, opts: SendMessageOptions): Promise<ChatApiResult> => {
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -129,6 +171,7 @@ export function useChat(): UseChatResult {
             sessionId: sessionIdRef.current,
             message,
             persona: opts.persona ?? "companion",
+            customPrompt: opts.customPrompt || undefined,
             image: opts.image ?? undefined,
           }),
         });
@@ -190,6 +233,95 @@ export function useChat(): UseChatResult {
       }
     },
     []
+  );
+
+  // ─── WebSocket send ──────────────────────────────────────────────────────
+  const sendViaWs = useCallback(
+    (message: string, opts: SendMessageOptions): Promise<ChatApiResult> => {
+      return new Promise((resolve) => {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          // WS unavailable — caller should fall back to SSE
+          resolve({ ok: false, error: "__WS_UNAVAILABLE__" });
+          return;
+        }
+
+        let full = "";
+        let mood: Emotion | undefined;
+        let suggestions: string[] = [];
+        let resolved = false;
+
+        const onMessage = (ev: MessageEvent) => {
+          let data: { type?: string; text?: string; mood?: Emotion; suggestions?: string[]; message?: string };
+          try {
+            data = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+
+          if (data.type === "chunk" && data.text) {
+            const cleanPartial = cleanReplyTags(data.text);
+            if (cleanPartial.length > full.length) {
+              const delta = cleanPartial.slice(full.length);
+              full = cleanPartial;
+              opts.onPartial?.(full, delta);
+            }
+          } else if (data.type === "done") {
+            mood = data.mood;
+            suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+            const cleanFull = cleanReplyTags(data.text ?? full);
+            if (cleanFull.length > full.length) {
+              const delta = cleanFull.slice(full.length);
+              full = cleanFull;
+              opts.onPartial?.(full, delta);
+            }
+            cleanup();
+            resolved = true;
+            resolve({ ok: true, reply: full, mood, suggestions });
+          } else if (data.type === "error") {
+            cleanup();
+            resolved = true;
+            resolve({ ok: false, error: data.message || "WebSocket error" });
+          }
+        };
+
+        const cleanup = () => {
+          ws.removeEventListener("message", onMessage);
+        };
+
+        ws.addEventListener("message", onMessage);
+
+        ws.send(
+          JSON.stringify({
+            type: "chat",
+            sessionId: sessionIdRef.current,
+            message,
+            persona: opts.persona ?? "companion",
+            customPrompt: opts.customPrompt || undefined,
+            image: opts.image ?? undefined,
+          })
+        );
+
+        // Safety timeout: if nothing comes back in 60s, fall back
+        setTimeout(() => {
+          if (!resolved) {
+            cleanup();
+            resolve({ ok: false, error: "WebSocket response timed out" });
+          }
+        }, 60_000);
+      });
+    },
+    []
+  );
+
+  // ─── Unified sendMessage: WS preferred, SSE fallback ─────────────────────
+  const sendMessage = useCallback(
+    async (message: string, opts: SendMessageOptions = {}): Promise<ChatApiResult> => {
+      const wsResult = await sendViaWs(message, opts);
+      if (wsResult.error !== "__WS_UNAVAILABLE__") return wsResult;
+      return sendViaSSE(message, opts);
+    },
+    [sendViaWs, sendViaSSE]
   );
 
   return { history, sessionId: sessionIdRef.current, logTurn, clearHistory, initSession, sendMessage };

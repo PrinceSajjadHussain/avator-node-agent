@@ -6,20 +6,17 @@ interface StatusBannerProps {
   onDismiss?: () => void;
 }
 
-/**
- * Persistent error banner on the left side of the screen.
- * kind="server" → the backend is unreachable: shows a Retry button.
- * kind="notice" → a text-only notice (e.g. a model error reply): dismissible.
- */
 export function StatusBanner({ kind, message, onRetry, checking, onDismiss }: StatusBannerProps) {
   return (
     <div
       role={kind === "server" ? "alert" : "status"}
-      className="fixed bottom-4 left-4 z-[70] flex max-w-[320px] animate-fade-in items-center gap-3 rounded-2xl border border-line bg-void-2/95 px-4 py-3 shadow-panel backdrop-blur-md"
+      className="fixed bottom-4 left-4 z-[70] flex max-w-[340px] animate-fade-in-up items-center gap-3 rounded-2xl border border-ink/[0.08] bg-void-2/90 px-4 py-3 shadow-[0_8px_32px_rgba(0,0,0,0.4)] backdrop-blur-2xl"
     >
       <span
-        className={`h-2 w-2 shrink-0 animate-dot-breathe rounded-full ${
-          kind === "server" ? "bg-err" : "bg-thinking"
+        className={`h-2 w-2 shrink-0 rounded-full animate-dot-breathe ${
+          kind === "server"
+            ? "bg-err shadow-[0_0_10px_rgba(255,94,60,0.5)]"
+            : "bg-ink shadow-[0_0_8px_var(--aera-border-strong)]"
         }`}
         aria-hidden="true"
       />
@@ -29,9 +26,9 @@ export function StatusBanner({ kind, message, onRetry, checking, onDismiss }: St
           type="button"
           onClick={onRetry}
           disabled={checking}
-          className="shrink-0 rounded-full border border-line px-3 py-1.5 font-mono text-[0.6rem] uppercase tracking-widest text-ink transition-colors hover:border-cyan/40 hover:text-cyan-bright disabled:opacity-50"
+          className="shrink-0 rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-1.5 font-mono text-[0.6rem] uppercase tracking-widest text-ink transition-all duration-300 hover:border-ink/[0.16] hover:text-ink disabled:opacity-50"
         >
-          {checking ? "…" : "Retry"}
+          {checking ? "..." : "Retry"}
         </button>
       ) : (
         onDismiss && (
@@ -39,9 +36,11 @@ export function StatusBanner({ kind, message, onRetry, checking, onDismiss }: St
             type="button"
             onClick={onDismiss}
             aria-label="Dismiss"
-            className="shrink-0 grid h-5 w-5 place-items-center rounded-full text-ink-faint transition-colors hover:bg-white/10 hover:text-ink"
+            className="shrink-0 grid h-6 w-6 place-items-center rounded-lg text-ink-faint transition-colors hover:bg-ink/[0.08] hover:text-ink"
           >
-            ✕
+            <svg className="h-3 w-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+              <path d="M3 3l6 6M9 3l-6 6" />
+            </svg>
           </button>
         )
       )}

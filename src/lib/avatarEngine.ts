@@ -87,6 +87,13 @@ function playNeuralAudio(
       analyser.fftSize = 256;
       source.connect(analyser);
       analyser.connect(ctx.destination);
+
+      // Also route to the recording capture node if active
+      const captureDest = (window as any).__aeraCaptureDest as MediaStreamAudioDestinationNode | null;
+      if (captureDest) {
+        try { analyser.connect(captureDest); } catch { /* already connected */ }
+      }
+
       const data = new Uint8Array(analyser.frequencyBinCount);
       const tick = () => {
         raf = requestAnimationFrame(tick);
@@ -136,7 +143,7 @@ function wrapProceduralAvatar(
   function remoteSpeakText(text: string, lang: SttLang, rate: number): Promise<void> {
     const prefs = getPrefs();
     const gender = prefs.gender ?? prefs.avatar?.gender ?? null;
-    return fetchTtsAudio(text, lang, gender, rate)
+    return fetchTtsAudio(text, lang, gender, rate, prefs.voiceEngine)
       .then(({ url }) => {
         const volume = prefs.volume ?? 1;
         return new Promise<void>((resolve) => {

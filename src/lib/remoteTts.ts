@@ -15,7 +15,10 @@ export const TTS_VOICES: Record<string, { female: string; male: string }> = {
   "es-ES": { female: "es-ES-ElviraNeural", male: "es-ES-AlvaroNeural" },
 };
 
-export function resolveTtsVoice(lang: SttLang, gender: AvatarGender | null | undefined): string {
+export function resolveTtsVoice(lang: SttLang, gender: AvatarGender | null | undefined, engine?: VoiceEngine): string {
+  if (engine === "kokoro") {
+    return resolveKokoroVoice(lang, gender);
+  }
   const table = TTS_VOICES[lang] ?? TTS_VOICES["en-US"];
   return table[gender ?? "female"];
 }

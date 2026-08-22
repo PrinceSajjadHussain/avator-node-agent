@@ -8,6 +8,7 @@ import type {
   Emotion,
   SpeechStreamHandle,
   SttLang,
+  VoiceEngine,
 } from "../types";
 
 const NOOP_STREAM: SpeechStreamHandle = {
@@ -24,6 +25,8 @@ export interface UseAvatarOptions {
   reducedMotion: boolean;
   /** Use the server's neural voices (edge-tts) when reachable. */
   neuralVoice: boolean;
+  /** TTS engine: "kokoro" | "edge" | "browser". */
+  voiceEngine: string;
   /** Which GLB to load; switching to a different model rebuilds the avatar. */
   avatar: AvatarPreset;
 }
@@ -70,6 +73,7 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
       appearance: optionsRef.current.appearance,
       reducedMotion: optionsRef.current.reducedMotion ?? false,
       neuralVoice: optionsRef.current.neuralVoice,
+      voiceEngine: optionsRef.current.voiceEngine as VoiceEngine | undefined,
       avatar: optionsRef.current.avatar,
       gender: optionsRef.current.avatar?.gender ?? null,
     }))

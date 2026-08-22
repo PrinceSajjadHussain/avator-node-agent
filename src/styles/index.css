@@ -9,216 +9,196 @@
     height: 100%;
   }
 
-  /*
-   * Without this, native controls (select/option, checkbox, range) render
-   * with the OS light theme — white dropdown options, white checkbox fill —
-   * regardless of our own dark Tailwind classes. This tells the browser
-   * itself to theme its native chrome dark; explicit bg/text classes on
-   * <select>/<option> below cover the rest.
-   */
   :root {
     color-scheme: dark;
+    --aera-void: 5 5 6;
+    --aera-void-2: 13 13 16;
+    --aera-surface: 20 20 23;
+    --aera-ink: 247 247 245;
+    --aera-ink-dim-o: 0.58;
+    --aera-ink-faint-o: 0.32;
+    --aera-border: rgba(255,255,255,0.06);
+    --aera-border-strong: rgba(255,255,255,0.12);
+    --aera-glass-bg: rgba(20,20,23,0.72);
+    --aera-glass-border: rgba(255,255,255,0.06);
   }
 
-  /*
-   * Some browsers only honor color-scheme when it's set on the control
-   * itself, not just the root — otherwise the dropdown list still renders
-   * with the OS light theme (white options). .fx-native-dark makes it
-   * explicit on every <select>.
-   */
+  [data-theme="light"] {
+    color-scheme: light;
+    --aera-void: 247 247 245;
+    --aera-void-2: 240 240 238;
+    --aera-surface: 255 255 255;
+    --aera-ink: 26 26 30;
+    --aera-ink-dim-o: 0.78;
+    --aera-ink-faint-o: 0.55;
+    --aera-border: rgba(0,0,0,0.08);
+    --aera-border-strong: rgba(0,0,0,0.18);
+    --aera-glass-bg: rgba(255,255,255,0.80);
+    --aera-glass-border: rgba(0,0,0,0.10);
+  }
+
   select,
   input[type="color"],
   input[type="range"],
   input[type="checkbox"] {
-    color-scheme: dark;
+    color-scheme: inherit;
   }
 
-  .fx-native-dark {
-    color-scheme: dark;
+  input, textarea, select {
+    color: rgb(var(--aera-ink));
+  }
+
+  ::placeholder {
+    color: rgb(var(--aera-ink) / 0.45);
   }
 
   body {
-    background:
-      radial-gradient(900px 600px at 50% 15%, rgba(110, 168, 255, 0.1), transparent 60%),
-      radial-gradient(1000px 500px at 50% 100%, rgba(110, 168, 255, 0.07), transparent 60%),
-      theme("colors.void.DEFAULT");
+    background: rgb(var(--aera-void));
+    color: rgb(var(--aera-ink));
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   ::selection {
-    background: rgba(110, 168, 255, 0.35);
-    color: #fff;
+    background: rgba(128,128,128,0.25);
+    color: inherit;
   }
 
   *:focus-visible {
-    outline: 2px solid theme("colors.cyan.bright");
+    outline: 1px solid rgba(128,128,128,0.5);
     outline-offset: 2px;
     border-radius: 4px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--aera-border);
+    border-radius: 10px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--aera-border-strong);
   }
 }
 
 @layer components {
-  /* Full-viewport film-grain overlay */
-  .fx-grain {
-    position: fixed;
-    inset: -50%;
-    z-index: 90;
-    pointer-events: none;
-    opacity: 0.03;
-    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>");
-    @apply animate-grain;
+  .fx-glass {
+    background: var(--aera-glass-bg);
+    backdrop-filter: blur(24px) saturate(1.4);
+    -webkit-backdrop-filter: blur(24px) saturate(1.4);
+    border: 1px solid var(--aera-glass-border);
   }
 
-  /* Perspective grid on the main background */
-  .fx-ambient-grid {
+  .fx-glass-panel {
+    background: var(--aera-glass-bg);
+    backdrop-filter: blur(32px) saturate(1.5);
+    -webkit-backdrop-filter: blur(32px) saturate(1.5);
+    border: 1px solid var(--aera-glass-border);
+    box-shadow: 0 24px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.04);
+  }
+
+  .fx-glass-card {
+    background: var(--aera-glass-bg);
+    backdrop-filter: blur(20px) saturate(1.3);
+    -webkit-backdrop-filter: blur(20px) saturate(1.3);
+    border: 1px solid var(--aera-glass-border);
+    box-shadow: 0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.04);
+    transition: box-shadow 0.25s ease, transform 0.25s cubic-bezier(.16,1,.3,1);
+  }
+  .fx-glass-card:hover {
+    box-shadow: 0 8px 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.06);
+    transform: translateY(-2px);
+  }
+
+  .fx-pill-toggle {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    background: var(--aera-border);
+    border: 1px solid var(--aera-border-strong);
+    cursor: pointer;
+    transition: background 0.2s ease;
+  }
+  .fx-pill-toggle::after {
+    content: "";
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 55%;
-    background-image:
-      linear-gradient(rgba(110, 168, 255, 0.16) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(110, 168, 255, 0.16) 1px, transparent 1px);
-    background-size: 42px 42px;
-    transform: perspective(400px) rotateX(62deg);
-    transform-origin: bottom;
-    mask-image: linear-gradient(to top, black, transparent 85%);
-    -webkit-mask-image: linear-gradient(to top, black, transparent 85%);
-    opacity: 0.5;
-    pointer-events: none;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgb(var(--aera-ink));
+    transition: transform 0.2s cubic-bezier(.16,1,.3,1);
+  }
+  .fx-pill-toggle[data-active="true"] {
+    background: var(--aera-border-strong);
+  }
+  .fx-pill-toggle[data-active="true"]::after {
+    transform: translateX(20px);
   }
 
-  .fx-ambient-particles {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background-image:
-      radial-gradient(1.5px 1.5px at 12% 22%, rgba(169, 204, 255, 0.7), transparent),
-      radial-gradient(1.5px 1.5px at 82% 15%, rgba(169, 204, 255, 0.55), transparent),
-      radial-gradient(1.5px 1.5px at 65% 68%, rgba(169, 204, 255, 0.6), transparent),
-      radial-gradient(1.5px 1.5px at 25% 78%, rgba(169, 204, 255, 0.45), transparent),
-      radial-gradient(1.5px 1.5px at 90% 55%, rgba(169, 204, 255, 0.5), transparent),
-      radial-gradient(1.5px 1.5px at 40% 40%, rgba(169, 204, 255, 0.4), transparent);
-    @apply animate-particle-drift;
+  .fx-glow-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--aera-border);
+    outline: none;
+    cursor: pointer;
+  }
+  .fx-glow-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: rgb(var(--aera-ink));
+    box-shadow: 0 0 8px rgba(128,128,128,0.15);
+    cursor: pointer;
+    transition: box-shadow 0.2s ease;
+  }
+  .fx-glow-slider::-webkit-slider-thumb:hover {
+    box-shadow: 0 0 16px rgba(128,128,128,0.25);
+  }
+  .fx-glow-slider::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: rgb(var(--aera-ink));
+    border: none;
+    box-shadow: 0 0 8px rgba(128,128,128,0.15);
+    cursor: pointer;
   }
 
-  /* Smaller perspective grid under the avatar stage */
-  .fx-stage-grid {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 42%;
-    z-index: 1;
-    background-image:
-      linear-gradient(rgba(110, 168, 255, 0.2) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(110, 168, 255, 0.2) 1px, transparent 1px);
-    background-size: 18px 18px;
-    transform: perspective(200px) rotateX(60deg);
-    transform-origin: bottom;
-    mask-image: linear-gradient(to top, black, transparent);
-    -webkit-mask-image: linear-gradient(to top, black, transparent);
-    opacity: 0.55;
-    pointer-events: none;
-  }
-
-  .fx-scanline {
-    position: absolute;
-    left: 6%;
-    right: 6%;
-    height: 2px;
-    z-index: 3;
-    background: linear-gradient(90deg, transparent, theme("colors.cyan.bright"), transparent);
-    box-shadow:
-      0 0 10px theme("colors.cyan.bright"),
-      0 0 18px rgba(110, 168, 255, 0.5);
-    opacity: 0;
-    pointer-events: none;
-    @apply animate-scan;
-  }
-  .fx-scanline[data-state="listening"] {
-    background: linear-gradient(90deg, transparent, theme("colors.listening"), transparent);
-    box-shadow: 0 0 10px theme("colors.listening");
-  }
-  .fx-scanline[data-state="thinking"] {
-    background: linear-gradient(90deg, transparent, theme("colors.thinking"), transparent);
-    box-shadow: 0 0 10px theme("colors.thinking");
-    animation-duration: 1.6s;
-  }
-
-  .fx-pedestal-glow {
-    position: absolute;
-    left: 50%;
-    bottom: -6%;
-    transform: translateX(-50%);
-    width: 70%;
-    height: 24%;
-    background: radial-gradient(ellipse at center, rgba(110, 168, 255, 0.5), transparent 70%);
-    filter: blur(8px);
-    opacity: 0.6;
-    pointer-events: none;
-    transition:
-      opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1),
-      background 0.5s cubic-bezier(0.16, 1, 0.3, 1);
-  }
-  .fx-pedestal-glow[data-state="listening"] {
-    background: radial-gradient(ellipse at center, rgba(57, 224, 200, 0.6), transparent 70%);
-    opacity: 0.85;
-  }
-  .fx-pedestal-glow[data-state="thinking"] {
-    background: radial-gradient(ellipse at center, rgba(185, 139, 255, 0.6), transparent 70%);
-    opacity: 0.85;
-  }
-  .fx-pedestal-glow[data-state="speaking"] {
-    opacity: 0.95;
-  }
-
-  /* Loading skeleton shimmer for the avatar GLB download */
   .fx-skeleton {
-    background: linear-gradient(
-      100deg,
-      rgba(255, 255, 255, 0.03) 30%,
-      rgba(110, 168, 255, 0.12) 50%,
-      rgba(255, 255, 255, 0.03) 70%
-    );
+    background: linear-gradient(100deg, var(--aera-border) 30%, var(--aera-border-strong) 50%, var(--aera-border) 70%);
     background-size: 200% 100%;
     @apply animate-skeleton-shimmer;
   }
 
-  /* Avatar loader ring — spins while the GLB model is being fetched/parsed */
   .fx-loader-ring {
-    border: 3px solid rgba(110, 168, 255, 0.18);
-    border-top-color: rgba(110, 168, 255, 0.95);
+    border: 3px solid var(--aera-border);
+    border-top-color: rgb(var(--aera-ink));
     @apply animate-spin;
-  }
-
-  /* Mic level meter ring — radius driven by a CSS var set from the AnalyserNode, no re-renders */
-  .fx-mic-level {
-    --level: 0;
-    box-shadow: 0 0 0 calc(2px + var(--level) * 16px) rgba(57, 224, 200, calc(0.15 + var(--level) * 0.35));
-    transition: box-shadow 70ms linear;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .fx-grain,
-  .fx-scanline,
-  .fx-ambient-particles,
   .animate-mic-pulse,
-  .animate-dot-breathe {
+  .animate-dot-breathe,
+  .animate-presence-pulse {
     animation: none !important;
-  }
-  .fx-scanline {
-    opacity: 0.4 !important;
-    top: 50% !important;
   }
 }
 
-/* App-level reduced-motion toggle (independent of OS setting) */
-[data-reduced-motion="true"] .fx-grain,
-[data-reduced-motion="true"] .fx-scanline,
-[data-reduced-motion="true"] .fx-ambient-particles,
 [data-reduced-motion="true"] .animate-mic-pulse,
 [data-reduced-motion="true"] .animate-dot-breathe,
+[data-reduced-motion="true"] .animate-presence-pulse,
 [data-reduced-motion="true"] * {
   animation-duration: 0.001ms !important;
   animation-iteration-count: 1 !important;

@@ -12,6 +12,7 @@
 //   Edge TTS is used as automatic fallback.
 import { synthesize as edgeSynthesize } from "./edgeTts.js";
 import * as kokoro from "./kokoro.js";
+import { detectLanguage } from "./languageDetect.js";
 
 const FALLBACK_VOICES = {
   en: "en-US-JennyNeural",
@@ -135,15 +136,44 @@ function buildTimepointsFromKokoro(marks, words, wordTimings, audioDurationSec) 
 /**
  * Synthesize with Kokoro (via Python sidecar), returning audio as base64 MP3
  * and word-boundary timepoints. Falls back to Edge TTS on any error.
+ *
+ * Supports automatic language detection: when no explicit Kokoro voice is
+ * provided, the text is analysed for its script and the matching Kokoro
+ * voice is used (e.g. Hindi text -> hf_alpha).
  */
 async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks, words) {
-  // Resolve Kokoro voice
-  const langKey = Object.keys(KOKORO_VOICES).find((k) => k.startsWith(langPrefix)) || "en-US";
-  const kokoroVoice = voice && voice.includes("_") ? voice : (KOKORO_VOICES[langKey]?.female || "af_heart");
+  const isMaleVoice = /\b(Guy|Ryan|Asad|Hamed|Alvaro|Madhur|Eric|Liam|Fenrir|Puck|Michael|Onyx|Santa|Adam|Echo|George|Daniel|Fable|Lewis)\b/i.test(voice || "");
+  const genderKey = isMaleVoice ? "male" : "female";
+  let kokoroVoice;
+  let kokoroLangPrefix = langPrefix || "en";
+
+  if (voice && voice.includes("_")) {
+    kokoroVoice = voice;
+    kokoroLangPrefix = voice[0] === "a" ? "en" : voice[0] === "b" ? "en" : voice[0] === "h" ? "hi" : voice[0] === "e" ? "es" : voice[0] === "j" ? "ja" : voice[0] === "z" ? "zh" : langPrefix || "en";
+  } else {
+    const detected = detectLanguage(text);
+    if (detected) {
+      const langKey = Object.keys(KOKORO_VOICES).find((k) => k.startsWith(detected.lang.slice(0, 2))) || "en-US";
+      const langVoices = KOKORO_VOICES[langKey];
+      const list = genderKey === "male" ? (langVoices?.male || []) : (langVoices?.female || []);
+      kokoroVoice = list[0] || null;
+      kokoroLangPrefix = detected.lang.slice(0, 2);
+      if (!kokoroVoice) {
+        const enKey = Object.keys(KOKORO_VOICES).find((k) => k.startsWith("en")) || "en-US";
+        const enList = genderKey === "male" ? KOKORO_VOICES[enKey].male : KOKORO_VOICES[enKey].female;
+        kokoroVoice = enList[0] || "af_heart";
+        kokoroLangPrefix = "en";
+      }
+    } else {
+      const enKey = Object.keys(KOKORO_VOICES).find((k) => k.startsWith(langPrefix || "en")) || "en-US";
+      const enList = genderKey === "male" ? KOKORO_VOICES[enKey].male : KOKORO_VOICES[enKey].female;
+      kokoroVoice = enList[0] || "af_heart";
+    }
+  }
 
   const speed = typeof speakingRate === "number" && Number.isFinite(speakingRate) ? speakingRate : 1;
 
-  const result = await kokoro.synthesize(text, kokoroVoice, langPrefix, speed);
+  const result = await kokoro.synthesize(text, kokoroVoice, kokoroLangPrefix, speed);
 
   // Kokoro returns WAV; convert to base64 and report as WAV encoding
   // TalkingHead supports WAV if we tell it the right encoding

@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AvatarStage, type AvatarStageHandle } from "./components/AvatarStage";
-import { FloatingWidget } from "./components/FloatingWidget";
-import { ChatPanel } from "./components/ChatPanel";
+import PresenceCanvas from "./components/PresenceCanvas";
+import { BottomDock } from "./components/BottomDock";
+import { RadialRing } from "./components/RadialRing";
 import { SettingsPanel } from "./components/SettingsPanel";
-import { Header } from "./components/Header";
+import { SessionTrace } from "./components/SessionTrace";
 import { Toast } from "./components/Toast";
 import { StatusBanner } from "./components/StatusBanner";
+import { CommandPalette } from "./components/CommandPalette";
+import { NotificationStack, type Notification } from "./components/NotificationStack";
 import { useSpeechRecognition } from "./hooks/useSpeechRecognition";
 import { useChat } from "./hooks/useChat";
 import { useAudioLevel } from "./hooks/useAudioLevel";
+import { useAudioExport } from "./hooks/useAudioExport";
+import { useCommandPalette } from "./hooks/useCommandPalette";
 import { detectMood } from "./lib/mood";
 import type {
   AvatarAppearance,
@@ -23,7 +28,6 @@ import type {
   SttLang,
   TimelineEntry,
   VoiceEngine,
-  WidgetState,
 } from "./types";
 import {
   AVATAR_PRESETS,
@@ -41,21 +45,16 @@ const SETTINGS_KEY = "aera_settings_v1";
 const AUTO_GREET_KEY = "aera_auto_greeted_v1";
 const APPEARANCE_KEY = "aera_appearance_v1";
 const TIMELINE_KEY = "aera_timeline_v1";
+const THEME_KEY = "aera_theme_v1";
 
 const BARGE_IN_MIN_LEVEL = 0.18;
 const BARGE_IN_HOLD_MS = 140;
 
-/** User messages that reference a file by name — the model can't read files, so answer locally. */
 const FILE_REF_RE =
   /\b[a-zA-Z0-9_]+\.(?:png|jpe?g|gif|webp|bmp|svg|pdf|txt|md|csv|docx?|xlsx?|pptx?|zip|rar|7z|mp3|mp4|wav|ogg|json)\b/i;
-
-/** Model replies that are really error text (e.g. "Cannot read image.png — no image support"). */
 const MODEL_ERROR_RE = /(?:^|[\s("])ERROR[:,\s]/i;
 const CANNOT_READ_RE = /cannot read .*\.(?:png|jpe?g|gif|webp|pdf|txt|mp[34]|json|zip)|does not support (?:image|file|multimodal)/i;
-
-/** Friendly local reply used whenever the model can't handle a file. */
 const FILES_NOTE = "I can't open files — describe what you're trying to do and I'll help.";
-
 const GREETINGS = [
   "Hi there, happy to see you — how can I help you today?",
   "Hey, good to have you here. What's on your mind?",
@@ -74,6 +73,7 @@ interface PersistedSettings {
   noiseGate: number;
   bargeIn: boolean;
   persona: PersonaId;
+  customPrompt: string;
   pttKey: PttKey;
   avatarId: string;
   customAvatarUrl: string;
@@ -86,7 +86,6 @@ function loadSettings(): PersistedSettings {
   try {
     const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
     if (raw && typeof raw === "object") {
-      // Migrate old neuralVoice boolean to voiceEngine
       let voiceEngine: VoiceEngine = raw.voiceEngine;
       if (!voiceEngine) {
         voiceEngine = raw.neuralVoice === false ? "browser" : "kokoro";
@@ -102,6 +101,7 @@ function loadSettings(): PersistedSettings {
         noiseGate: clamp(typeof raw.noiseGate === "number" ? raw.noiseGate : 0.12, 0, 0.8),
         bargeIn: raw.bargeIn !== false,
         persona: raw.persona === "tutor" || raw.persona === "interviewer" || raw.persona === "urdu-teacher" ? raw.persona : "companion",
+        customPrompt: typeof raw.customPrompt === "string" ? raw.customPrompt : "",
         pttKey: (PTT_KEYS as readonly string[]).includes(raw.pttKey) ? (raw.pttKey as PttKey) : "Space",
         avatarId: isCustomAvatarId(raw.avatarId) || raw.avatarId in AVATAR_PRESET_BY_ID ? raw.avatarId : "denim-boy",
         customAvatarUrl: typeof raw.customAvatarUrl === "string" ? raw.customAvatarUrl : "",
@@ -122,6 +122,7 @@ function loadSettings(): PersistedSettings {
     noiseGate: 0.12,
     bargeIn: false,
     persona: "companion",
+    customPrompt: "",
     pttKey: "Space",
     avatarId: "denim-boy",
     customAvatarUrl: "",
@@ -129,15 +130,8 @@ function loadSettings(): PersistedSettings {
   };
 }
 
-/** Stale model-error text (e.g. "Cannot read image.png") that must not reappear in the timeline. */
 const MODEL_ERROR_TEXT_RE = /^ERROR[:\s]|cannot read .*\.(?:png|jpe?g|gif|webp|pdf|txt|mp[34]|json|zip)|does not support (?:image|file|multimodal)|inform the user/i;
 
-/**
- * True when a speech-to-text transcript is really the avatar's own voice
- * echoing back through the speakers. Without this guard, auto-listen and
- * barge-in pick up the avatar's reply, submit it as a "user" message and
- * loop forever (and cut the reply short while doing it).
- */
 function isEchoTranscript(transcript: string, spoken: string): boolean {
   if (!spoken || !transcript) return false;
   const norm = (s: string) =>
@@ -178,8 +172,6 @@ function loadAppearance(): AvatarAppearance {
   try {
     const raw = JSON.parse(localStorage.getItem(APPEARANCE_KEY) || "null");
     if (raw && typeof raw === "object") {
-      // migrate the old dark default (or an untouched copy of it) to the new
-      // light "white" look so the avatar isn't dark unless the user chose so
       const isOldDefault =
         raw.skin === "#1a2740" && raw.hair === "#0f1524" && raw.outfit === "#1c2a4d" && raw.eye === "#a9ccff";
       if (isOldDefault) return { ...DEFAULT_APPEARANCE };
@@ -197,42 +189,39 @@ function loadAppearance(): AvatarAppearance {
 }
 
 export default function App() {
-  const [widgetState, setWidgetState] = useState<WidgetState>({ kind: "idle" });
-  const [sttLang, setSttLang] = useState<SttLang>(() => (localStorage.getItem(LANG_KEY) as SttLang) || "en-US");
+  // ---- persisted state ----
   const [settings, setSettings] = useState<PersistedSettings>(loadSettings);
   const [appearance, setAppearance] = useState<AvatarAppearance>(loadAppearance);
-  const [isHistoryOpen, setIsHistoryOpen] = useState(true);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [sttLang, setSttLang] = useState<SttLang>(() => (localStorage.getItem(LANG_KEY) as SttLang) || "en-US");
+  const [timeline, setTimeline] = useState<TimelineEntry[]>(loadTimeline);
+
+  // ---- runtime state ----
+  const [widgetState, setWidgetState] = useState<{ kind: string; message?: string }>({ kind: "idle" });
   const [streamingText, setStreamingText] = useState("");
   const [status, setStatus] = useState<"pending" | "ready" | "error">("pending");
   const [banner, setBanner] = useState<{ kind: "server" | "notice"; message: string } | null>(null);
   const [statusChecking, setStatusChecking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [footerNote, setFooterNote] = useState("Loading avatar · Web Speech STT/TTS · Gemini reasoning");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [micMuted, setMicMuted] = useState(false);
-  const [timeline, setTimeline] = useState<TimelineEntry[]>(loadTimeline);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const notifIdRef = useRef(0);
 
-  // resolve the current avatar preset; the custom GLB entry is built from
-  // its persisted URL + tone so the rest of the app sees a normal preset
-  const avatar = useMemo<AvatarPreset>(() => {
-    if (isCustomAvatarId(settings.avatarId)) {
-      return {
-        id: CUSTOM_AVATAR_ID,
-        label: "Custom GLB",
-        gender: settings.customGender,
-        body: settings.customGender === "male" ? "M" : "F",
-        url: settings.customAvatarUrl,
-      };
-    }
-    return AVATAR_PRESET_BY_ID[settings.avatarId] ?? AVATAR_PRESETS[0];
-  }, [settings.avatarId, settings.customGender, settings.customAvatarUrl]);
+  // ---- MONOLITH layout state ----
+  const [dockProgress, setDockProgress] = useState(0.05);
+  const [radialOpen, setRadialOpen] = useState(false);
+  const [expandedSegment, setExpandedSegment] = useState<string | null>(null);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [chromeVisible, setChromeVisible] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    return (localStorage.getItem(THEME_KEY) as "dark" | "light") || "dark";
+  });
+  const tabPressRef = useRef(false);
 
+  const commandPalette = useCommandPalette();
   const avatarRef = useRef<AvatarStageHandle>(null);
-  const toastTimerRef = useRef<number>();
-  const hasAutoGreetedRef = useRef(false);
-  const speechStreamRef = useRef<SpeechStreamHandle | null>(null);
+
+  // ---- ref guards ----
   const stateKindRef = useRef(widgetState.kind);
   stateKindRef.current = widgetState.kind;
   const bargeInRef = useRef(settings.bargeIn);
@@ -247,26 +236,53 @@ export default function App() {
   pttRef.current = settings.pttKey;
   const noiseGateRef = useRef(settings.noiseGate);
   noiseGateRef.current = settings.noiseGate;
-  // barge-in needs a level clearly above the noise gate to trigger
   const bargeInLevelRef = useRef(Math.max(settings.noiseGate, BARGE_IN_MIN_LEVEL));
   bargeInLevelRef.current = Math.max(settings.noiseGate, BARGE_IN_MIN_LEVEL);
 
-  // automatic barge-in: sustained mic level while speaking interrupts the avatar
   const firstVoiceAtRef = useRef<number | null>(null);
   const bargedInRef = useRef(false);
-  // tracks how loud the avatar's own voice is at the mic (speaker echo) so
-  // barge-in doesn't trip on it; decays so it adapts to volume changes
   const speakingEchoRef = useRef(0);
 
   const chat = useChat();
+  const toastTimerRef = useRef<number>();
+  const hasAutoGreetedRef = useRef(false);
+  const speechStreamRef = useRef<SpeechStreamHandle | null>(null);
+  const autoListenTimerRef = useRef<number>();
+  const scheduleAutoListenRef = useRef<((delayMs?: number) => void) | null>(null);
+  const lastSpokenTextRef = useRef("");
 
+  // ---- notifications ----
+  const addNotification = useCallback((message: string, type: Notification["type"] = "info") => {
+    const id = ++notifIdRef.current;
+    setNotifications((prev) => [...prev.slice(-3), { id, message, type, timestamp: Date.now() }]);
+  }, []);
+
+  const dismissNotification = useCallback((id: number) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+  }, []);
+
+  // ---- avatar preset ----
+  const avatar = useMemo<AvatarPreset>(() => {
+    if (isCustomAvatarId(settings.avatarId)) {
+      return {
+        id: CUSTOM_AVATAR_ID,
+        label: "Custom GLB",
+        gender: settings.customGender,
+        body: settings.customGender === "male" ? "M" : "F",
+        url: settings.customAvatarUrl,
+      };
+    }
+    return AVATAR_PRESET_BY_ID[settings.avatarId] ?? AVATAR_PRESETS[0];
+  }, [settings.avatarId, settings.customGender, settings.customAvatarUrl]);
+
+  // ---- toast ----
   const showToast = useCallback((message: string, ms = 4200) => {
     setToast(message);
     window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
   }, []);
 
-  // text-only notices (model error replies) auto-dismiss; server banners persist
+  // ---- banner auto-dismiss ----
   const bannerTimerRef = useRef<number>();
   useEffect(() => {
     if (banner?.kind !== "notice") return;
@@ -274,9 +290,7 @@ export default function App() {
     return () => window.clearTimeout(bannerTimerRef.current);
   }, [banner]);
 
-  // auto-match the voice to the avatar's gender: an explicitly selected OS
-  // voice that clashes with the new avatar is dropped so the gendered
-  // auto-pick takes over (neural voices always follow the avatar gender)
+  // ---- auto-match voice to avatar gender ----
   const prevAvatarGenderRef = useRef<AvatarGender | null>(null);
   useEffect(() => {
     const g = avatar.gender ?? null;
@@ -285,12 +299,18 @@ export default function App() {
       showToast("Voice matched to the new avatar.");
     }
     prevAvatarGenderRef.current = g;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings.avatarId]);
 
+  // ---- persist ----
   useEffect(() => {
     localStorage.setItem(LANG_KEY, sttLang);
   }, [sttLang]);
+
+  // ---- theme sync ----
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
 
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -301,9 +321,8 @@ export default function App() {
     localStorage.setItem(APPEARANCE_KEY, JSON.stringify(appearance));
   }, [appearance]);
 
-  // -------------------- voice-activity timeline --------------------
+  // ---- timeline ----
   const timelineIdRef = useRef(0);
-
   const addTimeline = useCallback((entry: Omit<TimelineEntry, "id" | "time">) => {
     setTimeline((prev) => [
       ...prev.slice(-299),
@@ -311,7 +330,6 @@ export default function App() {
     ]);
   }, []);
 
-  /** Attaches the final transcript/reply text to the most recent entry of a kind. */
   const patchTimelineText = useCallback((kind: TimelineEntry["kind"], text: string) => {
     if (!text) return;
     setTimeline((prev) => {
@@ -330,12 +348,11 @@ export default function App() {
     localStorage.setItem(TIMELINE_KEY, JSON.stringify(timeline.slice(-300)));
   }, [timeline]);
 
-  // -------------------- resume conversation on the server once it's ready --------------------
+  // ---- server status ----
   useEffect(() => {
     if (status === "ready") void chat.initSession();
   }, [status, chat.initSession]);
 
-  // -------------------- server status: check + graceful error + retry --------------------
   const checkStatus = useCallback(
     async (opts: { silent?: boolean } = {}) => {
       setStatusChecking(true);
@@ -365,10 +382,8 @@ export default function App() {
 
   useEffect(() => {
     void checkStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // while errored, auto-repoll so the app recovers when the server comes back
   useEffect(() => {
     if (status !== "error") return;
     const id = window.setInterval(() => void checkStatus({ silent: true }), 30000);
@@ -379,12 +394,7 @@ export default function App() {
     void checkStatus();
   }, [checkStatus]);
 
-  // -------------------- chat + speech --------------------
-  const autoListenTimerRef = useRef<number>();
-  const scheduleAutoListenRef = useRef<((delayMs?: number) => void) | null>(null);
-  // text the avatar has most recently spoken — used to discard STT echoes
-  const lastSpokenTextRef = useRef("");
-
+  // ---- speak reply ----
   const speakReply = useCallback(
     async (text: string, mood?: Emotion | null) => {
       setWidgetState({ kind: "speaking" });
@@ -398,6 +408,7 @@ export default function App() {
     [addTimeline, chat, sttLang]
   );
 
+  // ---- handle user message ----
   const handleUserMessage = useCallback(
     async (message: string, image?: string | null) => {
       if (!message) {
@@ -405,8 +416,6 @@ export default function App() {
         return;
       }
 
-      // the model can't open files — answer locally so it never generates error text
-      // (a real attached image is fine: it goes to the vision model)
       if (!image && FILE_REF_RE.test(message)) {
         await speakReply(FILES_NOTE);
         setWidgetState((prev) => (prev.kind === "speaking" ? { kind: "idle" } : prev));
@@ -416,8 +425,6 @@ export default function App() {
       setWidgetState({ kind: "thinking" });
       chat.logTurn("user", message);
       setSuggestions([]);
-      // don't keep listening while the avatar thinks/replies — the mic would
-      // pick up the avatar's own voice and restart the loop
       try {
         speech.stop();
       } catch {
@@ -425,7 +432,6 @@ export default function App() {
       }
       setStreamingText("");
 
-      // stream the reply and speak each chunk as it arrives
       const stream = avatarRef.current?.startStream({ lang: sttLang }) ?? null;
       speechStreamRef.current = stream;
 
@@ -433,6 +439,7 @@ export default function App() {
       let detectedError = false;
       const result = await chat.sendMessage(message, {
         persona: settingsRef.current.persona,
+        customPrompt: settingsRef.current.customPrompt || undefined,
         image: image ?? undefined,
         onPartial: (full, delta) => {
           if (!startedSpeaking) {
@@ -440,8 +447,6 @@ export default function App() {
             setWidgetState({ kind: "speaking" });
             addTimeline({ kind: "avatar-voice" });
           }
-          // Error text (e.g. "ERROR: Cannot read image.png …") must never be
-          // spoken or shown — cut it off as soon as it starts streaming in.
           if (!detectedError && (MODEL_ERROR_RE.test(full) || CANNOT_READ_RE.test(full))) {
             detectedError = true;
             stream?.abort();
@@ -460,8 +465,7 @@ export default function App() {
         if (speechStreamRef.current === stream) speechStreamRef.current = null;
         setBanner({
           kind: "notice",
-          message:
-            "The AI couldn't process that request — it may have tried to read a file. Try describing what you need in words.",
+          message: "The AI couldn't process that request — it may have tried to read a file. Try describing what you need in words.",
         });
         patchTimelineText("avatar-voice", FILES_NOTE);
         await speakReply(FILES_NOTE);
@@ -486,7 +490,6 @@ export default function App() {
         return;
       }
 
-      // model emitted error text instead of an answer — never log/speak it
       if (MODEL_ERROR_RE.test(reply) || CANNOT_READ_RE.test(reply)) {
         stream?.abort();
         if (speechStreamRef.current === stream) speechStreamRef.current = null;
@@ -505,7 +508,7 @@ export default function App() {
       try {
         await stream?.done;
       } catch {
-        /* aborted mid-speech (barge-in, new message) — nothing to do */
+        /* aborted mid-speech */
       }
       setStreamingText("");
       if (speechStreamRef.current === stream) {
@@ -513,21 +516,18 @@ export default function App() {
         setWidgetState((prev) =>
           prev.kind === "speaking" || prev.kind === "thinking" ? { kind: "idle" } : prev
         );
-        // the avatar finished the full reply — listen for the next instruction
         scheduleAutoListenRef.current?.(900);
       }
     },
     [addTimeline, chat, patchTimelineText, showToast, speakReply, sttLang]
   );
 
+  // ---- speech recognition ----
   const speech = useSpeechRecognition({
     lang: sttLang,
     onFinalResult: (transcript) => {
       if (isEchoTranscript(transcript, lastSpokenTextRef.current)) {
-        // the mic heard the avatar's own voice — discard it, never submit
         speech.stop();
-        // if the avatar was interrupted mid-reply by its own echo, resume
-        // speaking the part the user never heard
         const spoken = lastSpokenTextRef.current;
         if (spoken && spoken.length > transcript.length + 20) {
           const idx = spoken.toLowerCase().indexOf(transcript.toLowerCase());
@@ -558,7 +558,7 @@ export default function App() {
     },
   });
 
-  // -------------------- automatic barge-in (audio level) --------------------
+  // ---- barge-in ----
   const triggerBargeIn = useCallback(() => {
     avatarRef.current?.stopSpeaking();
     setWidgetState({ kind: "idle" });
@@ -582,11 +582,9 @@ export default function App() {
         speakingEchoRef.current = 0;
         return;
       }
-      // track the avatar's own voice echoing through the speakers; a real
-      // user must speak clearly louder than the echo to interrupt
       speakingEchoRef.current = Math.max(level, speakingEchoRef.current * 0.9);
       const threshold = Math.max(bargeInLevelRef.current, speakingEchoRef.current * 1.35 + 0.03);
-      if (level >= threshold) {
+      if (level >= threshold && vadStateRef.current === "speech") {
         if (firstVoiceAtRef.current === null) {
           firstVoiceAtRef.current = performance.now();
         } else if (!bargedInRef.current && performance.now() - firstVoiceAtRef.current > BARGE_IN_HOLD_MS) {
@@ -603,12 +601,27 @@ export default function App() {
   const handleLevelRef = useRef<(level: number) => void>(() => {});
   handleLevelRef.current = handleLevel;
 
-  const { meterRef, start: startMeter, stop: stopMeter } = useAudioLevel({
+  const { meterRef, start: startMeter, stop: stopMeter, vadState } = useAudioLevel({
     onLevel: (level) => handleLevelRef.current(level),
     noiseGate: settings.noiseGate,
   });
 
-  // -------------------- mic level meter: while listening, or while speaking with barge-in on --------------------
+  const vadStateRef = useRef<"silence" | "speech" | "hangover">("silence");
+  vadStateRef.current = vadState;
+
+  const { isRecording, duration: recordingDuration, startRecording, downloadRecording } = useAudioExport();
+
+  const handleToggleRecording = useCallback(async () => {
+    if (isRecording) {
+      await downloadRecording();
+      setToast("Recording saved");
+    } else {
+      await startRecording();
+      setToast("Recording started");
+    }
+  }, [isRecording, startRecording, downloadRecording]);
+
+  // ---- mic meter ----
   useEffect(() => {
     if (!micMuted && (speech.isListening || (widgetState.kind === "speaking" && settings.bargeIn))) {
       void startMeter();
@@ -617,6 +630,7 @@ export default function App() {
     }
   }, [micMuted, speech.isListening, widgetState.kind, settings.bargeIn, startMeter, stopMeter]);
 
+  // ---- listening controls ----
   const startListening = useCallback(() => {
     if (micMutedRef.current) {
       showToast("Mic is muted — unmute to talk.");
@@ -627,11 +641,10 @@ export default function App() {
     speech.start();
   }, [speech, showToast]);
 
-  // -------------------- auto-listen loop: speak fully, THEN listen -------------
   const scheduleAutoListen = useCallback(
     (delayMs = 900) => {
       window.clearTimeout(autoListenTimerRef.current);
-      if (micModeRef.current !== "toggle") return; // hold mode: the user presses the mic themselves
+      if (micModeRef.current !== "toggle") return;
       if (micMutedRef.current) return;
       autoListenTimerRef.current = window.setTimeout(() => {
         if (stateKindRef.current === "idle") startListening();
@@ -646,7 +659,6 @@ export default function App() {
     else startListening();
   }, [speech, startListening]);
 
-  // -------------------- mute / unmute the microphone --------------------
   const toggleMute = useCallback(() => {
     const next = !micMutedRef.current;
     micMutedRef.current = next;
@@ -660,19 +672,137 @@ export default function App() {
     }
   }, [speech, stopMeter, showToast]);
 
-  // -------------------- language selector --------------------
-  const handleLangChange = useCallback(
-    (next: SttLang) => {
-      setSttLang(next);
-      const meta = STT_LANGS.find((l) => l.code === next);
-      showToast(meta?.note ? `Listening in ${meta.label} — ${meta.note}` : `Listening in ${meta?.label ?? next}.`);
+  // ---- voice click from dock ----
+  const handleDockVoiceClick = useCallback(() => {
+    toggleMic();
+  }, [toggleMic]);
+
+  // ---- send text from dock ----
+  const handleSendText = useCallback(
+    (text: string, image?: string | null) => {
+      addTimeline({ kind: "typed", text: text || (image ? "Image attached" : "") });
+      avatarRef.current?.resumeAudio();
+      avatarRef.current?.stopSpeaking();
+      void handleUserMessage(text, image);
     },
-    [showToast]
+    [addTimeline, handleUserMessage]
   );
 
-  // -------------------- keyboard shortcut: customizable push-to-talk key --------------------
+  // ---- dock open/close via tapping the breathing dot ----
+  const toggleDock = useCallback(() => {
+    setDockProgress((p) => (p > 0.15 ? 0.05 : 0.4));
+  }, []);
+
+  // ---- radial ring ----
+  const toggleRadial = useCallback(() => {
+    setRadialOpen((o) => {
+      if (o) setExpandedSegment(null);
+      return !o;
+    });
+  }, []);
+
+  const handleSegmentClick = useCallback((segment: string) => {
+    setExpandedSegment((prev) => (prev === segment ? null : segment));
+    setIsSettingsOpen(true);
+    setRadialOpen(false);
+  }, []);
+
+  // ---- command palette actions ----
+  const handleCommandPaletteAction = useCallback(
+    (action: string) => {
+      commandPalette.close();
+      switch (action) {
+        case "toggle-mic":
+          toggleMic();
+          break;
+        case "clear-chat":
+          chat.clearHistory();
+          setSuggestions([]);
+          setTimeline([]);
+          setStreamingText("");
+          break;
+        case "export-txt": {
+          const lines = chat.history.map(
+            (t) => `[${new Date(t.ts).toLocaleTimeString()}] ${t.role === "user" ? "You" : "Agent"}: ${t.text}`
+          );
+          const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "aera-chat.txt";
+          a.click();
+          URL.revokeObjectURL(url);
+          addNotification("Chat exported as text", "success");
+          break;
+        }
+        case "export-json": {
+          const blob = new Blob(
+            [JSON.stringify({ app: "aera", turns: chat.history }, null, 2)],
+            { type: "application/json" }
+          );
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "aera-chat.json";
+          a.click();
+          URL.revokeObjectURL(url);
+          addNotification("Chat exported as JSON", "success");
+          break;
+        }
+        case "toggle-settings":
+          toggleRadial();
+          break;
+        case "toggle-chat":
+          toggleDock();
+          break;
+        case "toggle-mute":
+          toggleMute();
+          break;
+        case "switch-persona-companion":
+          setSettings((s) => ({ ...s, persona: "companion" as PersonaId }));
+          break;
+        case "switch-persona-tutor":
+          setSettings((s) => ({ ...s, persona: "tutor" as PersonaId }));
+          break;
+        case "switch-voice-kokoro":
+          setSettings((s) => ({ ...s, voiceEngine: "kokoro" as VoiceEngine, neuralVoice: true }));
+          break;
+        case "switch-voice-edge":
+          setSettings((s) => ({ ...s, voiceEngine: "edge" as VoiceEngine, neuralVoice: true }));
+          break;
+        case "switch-voice-browser":
+          setSettings((s) => ({ ...s, voiceEngine: "browser" as VoiceEngine, neuralVoice: false }));
+          break;
+        case "toggle-reduced-motion":
+          setSettings((s) => ({ ...s, reducedMotion: !s.reducedMotion }));
+          break;
+        case "reset-session":
+          chat.clearHistory();
+          setSuggestions([]);
+          setTimeline([]);
+          setStreamingText("");
+          addNotification("Session reset", "info");
+          break;
+        case "toggle-theme":
+          setTheme((t) => (t === "dark" ? "light" : "dark"));
+          break;
+      }
+    },
+    [commandPalette, toggleMic, toggleMute, toggleDock, toggleRadial, chat, addNotification, setTheme]
+  );
+
+  // ---- keyboard shortcuts ----
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      // "/" while idle opens command palette
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        if (target && /^(input|textarea|select)$/i.test(target.tagName)) return;
+        if (target?.isContentEditable) return;
+        commandPalette.open();
+        return;
+      }
+
       const cfg = parsePttKey(pttRef.current);
       if (e.code !== cfg.code) return;
       if (e.ctrlKey !== cfg.ctrl || e.altKey !== cfg.alt || e.shiftKey !== cfg.shift) return;
@@ -698,37 +828,29 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [toggleMic, startListening, speech]);
+  }, [toggleMic, startListening, speech, commandPalette]);
 
-  // -------------------- press-and-hold mic handlers (hold mode) --------------------
-  const handleMicDown = useCallback(() => {
-    if (micModeRef.current === "hold") startListening();
-  }, [startListening]);
+  // ---- first Tab press reveals all hidden chrome ----
+  useEffect(() => {
+    function onFirstTab(e: KeyboardEvent) {
+      if (e.key === "Tab" && !tabPressRef.current) {
+        tabPressRef.current = true;
+        setChromeVisible(true);
+      }
+    }
+    window.addEventListener("keydown", onFirstTab, { capture: true });
+    return () => window.removeEventListener("keydown", onFirstTab, { capture: true });
+  }, []);
 
-  const handleMicUp = useCallback(() => {
-    if (micModeRef.current === "hold") speech.stop();
-  }, [speech]);
-
-  // -------------------- auto-open chat drawer when the mic isn't supported --------------------
+  // ---- auto-open dock when mic not supported ----
   useEffect(() => {
     if (!speech.isSupported && status === "ready") {
-      setIsHistoryOpen(true);
+      setDockProgress(0.4);
       showToast("Voice input isn't supported in this browser — type your messages instead.");
     }
   }, [speech.isSupported, status, showToast]);
 
-  // -------------------- text input from drawer --------------------
-  const handleSendText = useCallback(
-    (text: string, image?: string | null) => {
-      addTimeline({ kind: "typed", text: text || (image ? "Image attached" : "") });
-      avatarRef.current?.resumeAudio();
-      avatarRef.current?.stopSpeaking();
-      void handleUserMessage(text, image);
-    },
-    [addTimeline, handleUserMessage]
-  );
-
-  // -------------------- auto-greet + auto-listen once ready --------------------
+  // ---- auto-greet ----
   useEffect(() => {
     if (status !== "ready" || hasAutoGreetedRef.current) return;
     hasAutoGreetedRef.current = true;
@@ -741,96 +863,208 @@ export default function App() {
         console.warn("[aera] auto-greet skipped:", err);
       }
     })();
-  }, [status, speakReply, startListening]);
+  }, [status, speakReply]);
 
-  const handleModeResolved = useCallback((mode: AvatarMode, fallbackMessage: string | null) => {
-    setFooterNote(
-      mode === "real"
-        ? "TalkingHead 3D avatar · Web Speech STT/TTS · Gemini reasoning"
-        : "Procedural avatar (fallback) · Web Speech STT/TTS · Gemini reasoning"
-    );
+  // ---- mode resolved callback ----
+  const handleModeResolved = useCallback((_mode: AvatarMode, fallbackMessage: string | null) => {
     if (fallbackMessage) showToast(fallbackMessage);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // ---- session trace scrub ----
+  const handleScrubToTurn = useCallback(
+    (index: number) => {
+      const turn = chat.history[index];
+      if (turn) {
+        showToast(`Turn ${index + 1}: ${turn.text.slice(0, 60)}${turn.text.length > 60 ? "..." : ""}`);
+      }
+    },
+    [chat.history, showToast]
+  );
+
+  // ---- presence canvas click handler ----
+  const handleCanvasActivity = useCallback(() => {
+    setChromeVisible(true);
+  }, []);
+
+  // ---- computed values ----
+  const isDockOpen = dockProgress > 0.15;
+  const avatarState = widgetState.kind as "idle" | "listening" | "thinking" | "speaking" | "error";
+  const currentDockHeight = 64 + dockProgress * (window.innerHeight * 0.9 - 64);
+
   return (
-    <div className="flex h-screen flex-col overflow-hidden">
+    <>
       <div className="fx-grain" aria-hidden="true" />
 
-      <Header
-        sttLang={sttLang}
-        onLangChange={handleLangChange}
-        status={status}
-        onOpenSettings={() => setIsSettingsOpen((v) => !v)}
-      />
-
-      <main className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
-        <div className="fx-ambient-grid" aria-hidden="true" />
-        <div className="fx-ambient-particles" aria-hidden="true" />
-      </main>
-
-      <footer className="border-t border-line px-[clamp(1.25rem,3vw,2.5rem)] py-3 text-center">
-        <span className="font-mono text-[0.62rem] tracking-wide text-ink-faint">{footerNote}</span>
-      </footer>
-
-      <FloatingWidget
-        state={widgetState.kind}
-        historyCount={chat.history.length}
-        isHistoryOpen={isHistoryOpen}
-        onToggleHistory={() => setIsHistoryOpen((v) => !v)}
-        isListening={speech.isListening}
-        micDisabled={!speech.isSupported || status !== "ready"}
-        muteDisabled={!speech.isSupported}
-        micMuted={micMuted}
-        onToggleMute={toggleMute}
-        onMicClick={toggleMic}
-        micMode={settings.micMode}
-        onMicDown={handleMicDown}
-        onMicUp={handleMicUp}
-        micLevelRef={meterRef}
-        stateLabel={widgetState.kind === "error" ? "ERROR" : undefined}
-        pttKey={settings.pttKey}
-        isFullscreen={isFullscreen}
-        onFullscreenChange={setIsFullscreen}
+      {/* PRESENCE STATE — full-screen avatar canvas */}
+      <PresenceCanvas
+        amplitude={vadState === "speech" ? 0.8 : vadState === "hangover" ? 0.3 : 0.05}
+        state={avatarState}
+        layoutProgress={isDockOpen ? dockProgress : 0}
+        chromeVisible={chromeVisible}
+        onActivity={handleCanvasActivity}
       >
-        <AvatarStage
-          ref={avatarRef}
-          state={widgetState.kind}
-          voiceURI={settings.voiceURI}
-          rate={settings.rate}
-          volume={settings.volume}
-          appearance={appearance}
-          reducedMotion={settings.reducedMotion}
-          neuralVoice={settings.neuralVoice}
-          avatar={avatar}
-          fullscreen={isFullscreen}
-          onModeResolved={handleModeResolved}
-        />
-      </FloatingWidget>
+        <div className="pointer-events-auto relative">
+          {/* Avatar Stage */}
+          <AvatarStage
+            ref={avatarRef}
+            state={widgetState.kind as "idle" | "listening" | "thinking" | "speaking" | "error"}
+            voiceURI={settings.voiceURI}
+            rate={settings.rate}
+            volume={settings.volume}
+            appearance={appearance}
+            reducedMotion={settings.reducedMotion}
+            neuralVoice={settings.neuralVoice}
+            voiceEngine={settings.voiceEngine}
+            avatar={avatar}
+            fullscreen={false}
+            onModeResolved={handleModeResolved}
+          />
+        </div>
+      </PresenceCanvas>
 
-      <ChatPanel
-        isOpen={isHistoryOpen}
-        onClose={() => setIsHistoryOpen(false)}
+      {/* CONVERSATION STATE — bottom dock */}
+      <BottomDock
+        isOpen={isDockOpen}
+        onClose={() => setDockProgress(0.05)}
         history={chat.history}
         streamingText={streamingText}
         isThinking={widgetState.kind === "thinking"}
-        onClear={() => {
-          chat.clearHistory();
-          setSuggestions([]);
-          setTimeline([]);
-          setStreamingText("");
-        }}
         onSend={handleSendText}
-        isListening={speech.isListening}
-        micSupported={speech.isSupported}
-        onMicClick={toggleMic}
-        micMode={settings.micMode}
-        onMicDown={handleMicDown}
-        onMicUp={handleMicUp}
         suggestions={suggestions}
-        timeline={timeline}
+        onVoiceClick={handleDockVoiceClick}
+        isListening={speech.isListening}
+        heightProgress={dockProgress}
+        onHeightChange={setDockProgress}
       />
 
+      {/* CONFIGURE STATE — radial settings ring */}
+      <RadialRing
+        isOpen={radialOpen}
+        expandedSegment={expandedSegment}
+        onSegmentClick={handleSegmentClick}
+        dockProgress={dockProgress}
+        onClose={() => {
+          setRadialOpen(false);
+          setExpandedSegment(null);
+        }}
+      />
+
+      {/* Session history trace */}
+      <SessionTrace
+        history={chat.history}
+        streamingText={streamingText}
+        onScrubToTurn={handleScrubToTurn}
+      />
+
+      {/* Chrome controls — visible on mouse activity or first Tab press */}
+      <div
+        className={`fixed left-1/2 top-4 z-[80] flex -translate-x-1/2 gap-1.5 rounded-2xl px-1.5 py-1 transition-opacity duration-500 ${
+          chromeVisible ? "opacity-100" : "pointer-events-none opacity-0"
+        }`}
+        style={{
+          background: "var(--aera-glass-bg)",
+          backdropFilter: "blur(24px) saturate(1.4)",
+          WebkitBackdropFilter: "blur(24px) saturate(1.4)",
+          border: "1px solid var(--aera-glass-border)",
+          boxShadow: "0 8px 32px rgba(0,0,0,0.4), inset 0 1px 0 var(--aera-glass-border)",
+        }}
+      >
+        {/* Settings glyph */}
+        <button
+          type="button"
+          onClick={toggleRadial}
+          aria-label="Open settings"
+          className="grid h-8 w-8 place-items-center rounded-xl text-ink-faint transition-all duration-150 hover:bg-ink/[0.06] hover:text-ink"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72 1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+          </svg>
+        </button>
+        {/* Mute toggle */}
+        <button
+          type="button"
+          onClick={toggleMute}
+          aria-label={micMuted ? "Unmute mic" : "Mute mic"}
+          className={`grid h-8 w-8 place-items-center rounded-xl transition-all duration-150 ${
+            micMuted
+              ? "bg-ink/[0.08] text-ink"
+              : "text-ink-faint hover:bg-ink/[0.06] hover:text-ink"
+          }`}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            {micMuted ? (
+              <>
+                <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z" />
+                <path d="M19 11a7 7 0 0 1-14 0" />
+                <path d="M12 18v3" />
+                <line x1="1" y1="1" x2="23" y2="23" strokeWidth="2" />
+              </>
+            ) : (
+              <>
+                <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z" />
+                <path d="M19 11a7 7 0 0 1-14 0" />
+                <path d="M12 18v3" />
+              </>
+            )}
+          </svg>
+        </button>
+        {/* Status indicator */}
+        <div
+          className="grid h-8 w-8 place-items-center rounded-xl"
+          style={{
+            background: status === "error" ? "rgba(255,90,69,0.08)" : "transparent",
+          }}
+        >
+          <span
+            className={`h-2 w-2 rounded-full ${
+              status === "ready" ? "bg-emerald-400" : status === "error" ? "bg-red-400" : "bg-amber-400 animate-pulse"
+            }`}
+          />
+        </div>
+        {/* Theme toggle */}
+        <button
+          type="button"
+          onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+          className="grid h-8 w-8 place-items-center rounded-xl text-ink-faint transition-all duration-150 hover:bg-ink/[0.06] hover:text-ink"
+        >
+          {theme === "dark" ? (
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <circle cx="12" cy="12" r="5" />
+              <path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72 1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          )}
+        </button>
+        {/* Cmd+K hint */}
+        <div className="grid h-8 place-items-center rounded-xl px-2">
+          <span className="font-mono text-[0.5rem] text-ink-faint/50">/</span>
+        </div>
+      </div>
+
+      {/* Breathing dot — tap to toggle dock */}
+      <button
+        type="button"
+        onClick={toggleDock}
+        aria-label={isDockOpen ? "Close chat" : "Open chat"}
+        className="fixed left-1/2 z-[70] -translate-x-1/2 transition-all duration-500"
+        style={{ bottom: isDockOpen ? Math.min(currentDockHeight + 16, window.innerHeight * 0.9 + 76) : 24 }}
+      >
+        <span
+          className="block h-2.5 w-2.5 rounded-full"
+          style={{
+            background: "rgb(var(--aera-ink))",
+            boxShadow: `0 0 12px var(--aera-border-strong), 0 0 4px var(--aera-border)`,
+            animation: "animate-dot-breathe 2.4s ease-in-out infinite",
+          }}
+        />
+      </button>
+
+      {/* Settings panel — opened by radial ring segments */}
       <SettingsPanel
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -849,6 +1083,7 @@ export default function App() {
           voiceEngine,
           neuralVoice: voiceEngine !== "browser",
         }))}
+        sttLang={sttLang}
         appearance={appearance}
         onAppearanceChange={setAppearance}
         micMode={settings.micMode}
@@ -859,6 +1094,8 @@ export default function App() {
         onBargeInChange={(bargeIn) => setSettings((s) => ({ ...s, bargeIn }))}
         persona={settings.persona}
         onPersonaChange={(persona) => setSettings((s) => ({ ...s, persona }))}
+        customPrompt={settings.customPrompt}
+        onCustomPromptChange={(customPrompt) => setSettings((s) => ({ ...s, customPrompt }))}
         pttKey={settings.pttKey}
         onPttKeyChange={(pttKey) => setSettings((s) => ({ ...s, pttKey }))}
         avatarId={settings.avatarId}
@@ -869,8 +1106,20 @@ export default function App() {
         onCustomGenderChange={(customGender) => setSettings((s) => ({ ...s, customGender }))}
       />
 
+      {/* Toast */}
       <Toast message={toast} />
 
+      {/* Notification stack */}
+      <NotificationStack notifications={notifications} onDismiss={dismissNotification} />
+
+      {/* Command palette (Cmd/Ctrl+K or /) */}
+      <CommandPalette
+        isOpen={commandPalette.isOpen}
+        onClose={commandPalette.close}
+        onExecute={handleCommandPaletteAction}
+      />
+
+      {/* Status banner */}
       {banner && (
         <StatusBanner
           kind={banner.kind}
@@ -880,6 +1129,6 @@ export default function App() {
           onDismiss={banner.kind === "notice" ? () => setBanner(null) : undefined}
         />
       )}
-    </div>
+    </>
   );
 }

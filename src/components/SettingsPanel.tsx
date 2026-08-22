@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import type { AvatarAppearance, AvatarGender, MicMode, PersonaId, PttKey, SttLang, VoiceEngine } from "../types";
 import {
   AVATAR_PRESET_BY_ID,
@@ -30,6 +30,7 @@ interface SettingsPanelProps {
   neuralVoice: boolean;
   voiceEngine: VoiceEngine;
   onVoiceEngineChange: (engine: VoiceEngine) => void;
+  sttLang: SttLang;
   appearance: AvatarAppearance;
   onAppearanceChange: (a: AvatarAppearance) => void;
   micMode: MicMode;
@@ -40,6 +41,8 @@ interface SettingsPanelProps {
   onBargeInChange: (v: boolean) => void;
   persona: PersonaId;
   onPersonaChange: (p: PersonaId) => void;
+  customPrompt: string;
+  onCustomPromptChange: (v: string) => void;
   pttKey: PttKey;
   onPttKeyChange: (key: PttKey) => void;
   avatarId: string;
@@ -57,6 +60,33 @@ const COLOR_FIELDS: { key: keyof AvatarAppearance; label: string }[] = [
   { key: "eye", label: "Eyes" },
 ];
 
+function GlassCard({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="bg-ink/[0.03] border border-ink/[0.08] rounded-2xl p-5 space-y-3">
+      <h3 className="font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">{title}</h3>
+      {children}
+    </div>
+  );
+}
+
+function PillToggle({ checked, onToggle }: { checked: boolean; onToggle: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onToggle(!checked)}
+      className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 bg-ink/[0.06] focus:outline-none focus-visible:ring-2 focus-visible:ring-white/20"
+    >
+      <span
+        className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 ease-in-out ${
+          checked ? "translate-x-[1.25rem]" : "translate-x-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
 /** Popover settings panel: persona, TTS voice, rate/volume, mic tuning, avatar colors. */
 export function SettingsPanel({
   isOpen,
@@ -72,6 +102,7 @@ export function SettingsPanel({
   neuralVoice,
   voiceEngine,
   onVoiceEngineChange,
+  sttLang,
   appearance,
   onAppearanceChange,
   micMode,
@@ -82,6 +113,8 @@ export function SettingsPanel({
   onBargeInChange,
   persona,
   onPersonaChange,
+  customPrompt,
+  onCustomPromptChange,
   pttKey,
   onPttKeyChange,
   avatarId,
@@ -109,7 +142,7 @@ export function SettingsPanel({
   }, []);
 
   const previewSample =
-    "Hi, I'm your AI companion. This is how my voice sounds — natural, clear, and human.";
+    "Hi, I'm your AI companion. This is how my voice sounds \u2014 natural, clear, and human.";
 
   const currentGender: AvatarGender = isCustomAvatarId(avatarId)
     ? customGender
@@ -122,10 +155,9 @@ export function SettingsPanel({
     previewTimerRef.current = window.setTimeout(() => setPreviewing(false), 4000);
     try {
       if (voiceEngine === "kokoro") {
-        const lang = STT_LANGS[0].code;
         const kokoroLang = "en-US";
         const langVoices = KOKORO_VOICES[kokoroLang] || KOKORO_VOICES["en-US"];
-        const voice = currentGender === "male" ? langVoices.male[0] : langVoices.female[0];
+        const voice = voiceURI || (currentGender === "male" ? langVoices.male[0] : langVoices.female[0]);
         const res = await fetch("/api/tts/kokoro", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -194,7 +226,7 @@ export function SettingsPanel({
 
   const renderVoiceOptions = (list: SpeechSynthesisVoice[]) =>
     list.map((v) => (
-      <option key={v.voiceURI} value={v.voiceURI} className="bg-void-2 text-ink">
+      <option key={v.voiceURI} value={v.voiceURI} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
         {v.name} ({v.lang})
       </option>
     ));
@@ -202,350 +234,377 @@ export function SettingsPanel({
   return (
     <>
       <div aria-hidden="true" onClick={onClose} className="fixed inset-0 z-[97]" />
-<div
-          role="dialog"
-          aria-label="Settings"
-          className="fixed right-4 top-16 z-[98] max-h-[calc(100vh-5rem)] w-80 animate-fade-in overflow-y-auto rounded-2xl border border-line bg-void-2/95 p-4 shadow-panel backdrop-blur-md"
-        >
-        <div className="mb-3 flex items-center justify-between">
-          <span className="font-mono text-[0.62rem] uppercase tracking-[0.24em] text-ink-faint">Settings</span>
-          <button type="button" onClick={onClose} aria-label="Close settings" className="text-ink-dim hover:text-ink">
-            ✕
-          </button>
-        </div>
-
-        <label className="mb-3 block">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">Persona</span>
-          <select
-            value={persona}
-            onChange={(e) => onPersonaChange(e.target.value as PersonaId)}
-            className="fx-native-dark w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink focus:border-cyan/50"
-          >
-            {(Object.keys(PERSONA_META) as PersonaId[]).map((id) => (
-              <option key={id} value={id} className="bg-void-2 text-ink">
-                {PERSONA_META[id].label} — {PERSONA_META[id].hint}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <div className="mb-3">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">Avatar</span>
-          <div className="grid grid-cols-2 gap-1.5">
-            {AVATAR_PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => onAvatarIdChange(p.id)}
-                className={`rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
-                  avatarId === p.id
-                    ? "border-cyan/60 bg-cyan/10 text-cyan-bright"
-                    : "border-line bg-white/[0.04] text-ink-dim hover:text-ink"
-                }`}
-              >
-                <span className="block truncate text-xs font-medium">{p.label}</span>
-                <span className="block font-mono text-[0.55rem] uppercase tracking-wider text-ink-faint">
-                  {p.gender === "female" ? "♀ Female voice" : "♂ Male voice"}
-                </span>
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => onAvatarIdChange(CUSTOM_AVATAR_ID)}
-              className={`rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
-                isCustomAvatarId(avatarId)
-                  ? "border-cyan/60 bg-cyan/10 text-cyan-bright"
-                  : "border-line bg-white/[0.04] text-ink-dim hover:text-ink"
-              }`}
-            >
-              <span className="block truncate text-xs font-medium">Custom GLB…</span>
-              <span className="block font-mono text-[0.55rem] uppercase tracking-wider text-ink-faint">
-                {customGender === "female" ? "♀ Female voice" : "♂ Male voice"}
-              </span>
-            </button>
-          </div>
-
-          {isCustomAvatarId(avatarId) && (
-            <div className="mt-2 space-y-2">
-              <input
-                type="text"
-                value={customAvatarUrl}
-                onChange={(e) => onCustomAvatarUrlChange(e.target.value)}
-                placeholder="https://…/model.glb"
-                spellCheck={false}
-                className="w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint focus:border-cyan/50"
-              />
-              {customAvatarUrl && !isValidGlbUrl(customAvatarUrl) && (
-                <p className="text-[0.6rem] leading-relaxed text-err">
-                  Must be a full https:// URL ending in .glb
-                </p>
-              )}
-              <div className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-white/[0.04] p-1">
-                {(
-                  [
-                    { value: "female", label: "♀ Female" },
-                    { value: "male", label: "♂ Male" },
-                  ] as const
-                ).map((g) => (
-                  <button
-                    key={g.value}
-                    type="button"
-                    onClick={() => onCustomGenderChange(g.value)}
-                    className={`rounded-md px-2 py-1.5 text-xs transition-colors ${
-                      customGender === g.value ? "bg-cyan/15 text-cyan-bright" : "text-ink-dim hover:text-ink"
-                    }`}
-                  >
-                    {g.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          <p className="mt-1.5 text-[0.6rem] leading-relaxed text-ink-faint">
-            The voice tone follows the avatar automatically when Voice is on Auto. Custom GLB accepts any
-            TalkingHead-compatible model — e.g. one generated from a photo.
-          </p>
-        </div>
-
-        {/* Voice Engine Selector */}
-        <div className="mb-3">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            Voice engine
+      <div
+        role="dialog"
+        aria-label="Settings"
+        className="fixed right-0 top-0 z-[98] h-full w-[360px] animate-slide-in-left overflow-y-auto border-l border-ink/[0.08] bg-void-2/90 backdrop-blur-3xl"
+      >
+        <div className="flex items-center justify-between px-5 pt-5 pb-2">
+          <span className="font-[family-name:var(--font-space-grotesk)] text-base font-medium text-ink">
+            Settings
           </span>
-          <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-white/[0.04] p-1">
-            {(Object.keys(VOICE_ENGINE_META) as VoiceEngine[]).map((engine) => (
-              <button
-                key={engine}
-                type="button"
-                onClick={() => onVoiceEngineChange(engine)}
-                className={`rounded-md px-2 py-1.5 text-center transition-colors ${
-                  voiceEngine === engine
-                    ? "bg-cyan/15 text-cyan-bright"
-                    : "text-ink-dim hover:text-ink"
-                }`}
-              >
-                <span className="block text-xs font-medium">{VOICE_ENGINE_META[engine].label}</span>
-                <span className="block font-mono text-[0.5rem] leading-tight text-ink-faint">
-                  {VOICE_ENGINE_META[engine].hint}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Voice selection — adapts to engine */}
-        <label className="mb-3 block">
-          <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            <span>
-              Voice
-              {voiceEngine === "kokoro" && <span className="ml-1 text-cyan-bright">(Kokoro AI)</span>}
-              {voiceEngine === "edge" && <span className="ml-1 text-cyan-bright">(Edge neural)</span>}
-            </span>
-            <button
-              type="button"
-              onClick={handlePreview}
-              disabled={previewing}
-              title="Hear this voice"
-              className={`rounded-full border px-2 py-0.5 font-mono text-[0.55rem] uppercase tracking-widest transition-colors ${
-                previewing
-                  ? "cursor-default border-cyan/40 text-cyan-bright"
-                  : "border-line text-ink-faint hover:border-cyan/40 hover:text-cyan-bright"
-              }`}
-            >
-              {previewing ? "Playing…" : "▶ Preview"}
-            </button>
-          </span>
-
-          {voiceEngine === "kokoro" ? (
-            <KokoroVoiceSelect
-              gender={currentGender}
-              selectedVoice={voiceURI}
-              onSelect={onVoiceChange}
-            />
-          ) : voiceEngine === "edge" ? (
-            <select
-              value=""
-              disabled
-              className="fx-native-dark w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink focus:border-cyan/50"
-            >
-              <option value="" className="bg-void-2 text-ink">
-                Auto (matches avatar)
-              </option>
-            </select>
-          ) : (
-            <select
-              value={voiceURI ?? ""}
-              onChange={(e) => onVoiceChange(e.target.value || null)}
-              className="fx-native-dark w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink focus:border-cyan/50"
-            >
-              <option value="" className="bg-void-2 text-ink">
-                Auto (matches avatar)
-              </option>
-              {femaleVoices.length > 0 && (
-                <optgroup label={`♀ Female (${femaleVoices.length})`}>{renderVoiceOptions(femaleVoices)}</optgroup>
-              )}
-              {maleVoices.length > 0 && (
-                <optgroup label={`♂ Male (${maleVoices.length})`}>{renderVoiceOptions(maleVoices)}</optgroup>
-              )}
-              {otherVoices.length > 0 && (
-                <optgroup label={`Other (${otherVoices.length})`}>{renderVoiceOptions(otherVoices)}</optgroup>
-              )}
-            </select>
-          )}
-        </label>
-
-        <label className="mb-3 block">
-          <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            <span>Speech rate</span>
-            <span className="text-cyan-bright">{rate.toFixed(2)}×</span>
-          </span>
-          <input
-            type="range"
-            min={0.6}
-            max={1.6}
-            step={0.02}
-            value={rate}
-            onChange={(e) => onRateChange(parseFloat(e.target.value))}
-            className="w-full accent-cyan"
-          />
-        </label>
-
-        <label className="mb-3 block">
-          <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            <span>Output volume</span>
-            <span className="text-cyan-bright">{Math.round(volume * 100)}%</span>
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={volume}
-            onChange={(e) => onVolumeChange(parseFloat(e.target.value))}
-            className="w-full accent-cyan"
-          />
-        </label>
-
-        <div className="mb-3">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">Mic mode</span>
-          <div className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-white/[0.04] p-1">
-            {(
-              [
-                { value: "toggle", label: "Tap to talk" },
-                { value: "hold", label: "Hold to talk" },
-              ] as const
-            ).map((mode) => (
-              <button
-                key={mode.value}
-                type="button"
-                onClick={() => onMicModeChange(mode.value)}
-                className={`rounded-md px-2 py-1.5 text-xs transition-colors ${
-                  micMode === mode.value ? "bg-cyan/15 text-cyan-bright" : "text-ink-dim hover:text-ink"
-                }`}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <label className="mb-3 block">
-          <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            <span>Mic noise gate</span>
-            <span className="text-cyan-bright">{noiseGate.toFixed(2)}</span>
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={0.8}
-            step={0.01}
-            value={noiseGate}
-            onChange={(e) => onNoiseGateChange(parseFloat(e.target.value))}
-            className="w-full accent-cyan"
-          />
-          <p className="mt-1 text-[0.6rem] leading-relaxed text-ink-faint">
-            Levels below this are treated as silence. Higher = less sensitive barge-in.
-          </p>
-        </label>
-
-        <div className="mb-3">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            Push-to-talk key
-          </span>
-          <select
-            value={pttKey}
-            onChange={(e) => onPttKeyChange(e.target.value as PttKey)}
-            className="fx-native-dark w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink focus:border-cyan/50"
-          >
-            {PTT_KEYS.map((k) => (
-              <option key={k} value={k} className="bg-void-2 text-ink">
-                {k}
-              </option>
-            ))}
-          </select>
-          <p className="mt-1 text-[0.6rem] leading-relaxed text-ink-faint">
-            Hold to talk with the mic button, or tap {pttKey} as a shortcut.
-          </p>
-        </div>
-
-        <label className="mb-3 flex cursor-pointer items-center justify-between rounded-lg border border-line px-3 py-2.5">
-          <span className="text-sm text-ink-dim">Barge-in (interrupt avatar)</span>
-          <input
-            type="checkbox"
-            checked={bargeIn}
-            onChange={(e) => onBargeInChange(e.target.checked)}
-            className="h-4 w-4 accent-cyan"
-          />
-        </label>
-
-        <div className="mb-3">
-          <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
-            Avatar colors
-          </span>
-          <div className="grid grid-cols-2 gap-2">
-            {COLOR_FIELDS.map((field) => (
-              <label
-                key={field.key}
-                className="flex items-center gap-2 rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5"
-              >
-                <input
-                  type="color"
-                  value={appearance[field.key]}
-                  onChange={(e) => onAppearanceChange({ ...appearance, [field.key]: e.target.value })}
-                  className="h-7 w-8 cursor-pointer rounded border border-line bg-transparent p-0"
-                  aria-label={`${field.label} color`}
-                />
-                <span className="text-xs text-ink-dim">{field.label}</span>
-              </label>
-            ))}
-          </div>
           <button
             type="button"
-            onClick={() => onAppearanceChange({ ...DEFAULT_APPEARANCE })}
-            className="mt-2 w-full rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-dim hover:text-ink"
+            onClick={onClose}
+            aria-label="Close settings"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-faint transition-colors hover:bg-ink/[0.06] hover:text-ink"
           >
-            Reset colors
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+              <path d="M1 1l12 12M13 1L1 13" />
+            </svg>
           </button>
-          <p className="mt-2 text-[0.6rem] leading-relaxed text-ink-faint">
-            Applies to the stylized avatar; best effort on the realistic one.
-          </p>
         </div>
 
-        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-line px-3 py-2.5">
-          <span className="text-sm text-ink-dim">Reduced motion</span>
-          <input
-            type="checkbox"
-            checked={reducedMotion}
-            onChange={(e) => onReducedMotionChange(e.target.checked)}
-            className="h-4 w-4 accent-cyan"
-          />
-        </label>
+        <div className="space-y-3 px-5 pb-8">
+          {/* Card 1: Persona */}
+          <GlassCard title="Persona">
+            <select
+              value={persona}
+              onChange={(e) => onPersonaChange(e.target.value as PersonaId)}
+              className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none transition-colors focus:border-ink/[0.16]"
+            >
+              {(Object.keys(PERSONA_META) as PersonaId[]).map((id) => (
+                <option key={id} value={id} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
+                  {PERSONA_META[id].label} {"\u2014"} {PERSONA_META[id].hint}
+                </option>
+              ))}
+            </select>
+          </GlassCard>
+
+          {/* Card 2: Avatar */}
+          <GlassCard title="Avatar">
+            <div className="grid grid-cols-2 gap-2">
+              {AVATAR_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => onAvatarIdChange(p.id)}
+                  className={`rounded-xl border px-3 py-2 text-left transition-all duration-200 ${
+                    avatarId === p.id
+                      ? "border-ink/20 bg-ink/[0.08] text-ink"
+                      : "border-ink/[0.08] bg-ink/[0.02] text-ink-dim hover:border-ink/[0.14] hover:text-ink"
+                  }`}
+                >
+                  <span className="block truncate text-xs font-medium">{p.label}</span>
+                  <span className="block font-mono text-[0.5rem] uppercase tracking-wider text-ink-faint">
+                    {p.gender === "female" ? "\u2640 Female voice" : "\u2642 Male voice"}
+                  </span>
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => onAvatarIdChange(CUSTOM_AVATAR_ID)}
+                className={`rounded-xl border px-3 py-2 text-left transition-all duration-200 ${
+                  isCustomAvatarId(avatarId)
+                    ? "border-ink/20 bg-ink/[0.08] text-ink"
+                    : "border-ink/[0.08] bg-ink/[0.02] text-ink-dim hover:border-ink/[0.14] hover:text-ink"
+                }`}
+              >
+                <span className="block truncate text-xs font-medium">Custom GLB...</span>
+                <span className="block font-mono text-[0.5rem] uppercase tracking-wider text-ink-faint">
+                  {customGender === "female" ? "\u2640 Female voice" : "\u2642 Male voice"}
+                </span>
+              </button>
+            </div>
+
+            {isCustomAvatarId(avatarId) && (
+              <div className="mt-3 space-y-2">
+                <input
+                  type="text"
+                  value={customAvatarUrl}
+                  onChange={(e) => onCustomAvatarUrlChange(e.target.value)}
+                  placeholder="https://.../model.glb"
+                  spellCheck={false}
+                  className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-ink/[0.16]"
+                />
+                {customAvatarUrl && !isValidGlbUrl(customAvatarUrl) && (
+                  <p className="text-[0.6rem] leading-relaxed text-red-400">
+                    Must be a full https:// URL ending in .glb
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-1 rounded-xl border border-ink/[0.08] bg-ink/[0.03] p-1">
+                  {(
+                    [
+                      { value: "female", label: "\u2640 Female" },
+                      { value: "male", label: "\u2642 Male" },
+                    ] as const
+                  ).map((g) => (
+                    <button
+                      key={g.value}
+                      type="button"
+                      onClick={() => onCustomGenderChange(g.value)}
+                      className={`rounded-lg px-2 py-1.5 text-xs transition-colors ${
+                        customGender === g.value ? "bg-ink/[0.10] text-ink" : "text-ink-dim hover:text-ink"
+                      }`}
+                    >
+                      {g.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <p className="text-[0.6rem] leading-relaxed text-ink-faint">
+              The voice tone follows the avatar automatically when Voice is on Auto. Custom GLB accepts any
+              TalkingHead-compatible model {"\u2014"} e.g. one generated from a photo.
+            </p>
+          </GlassCard>
+
+          {/* Card 3: Voice Engine */}
+          <GlassCard title="Voice Engine">
+            <div className="grid grid-cols-3 gap-1.5">
+              {(Object.keys(VOICE_ENGINE_META) as VoiceEngine[]).map((engine) => (
+                <button
+                  key={engine}
+                  type="button"
+                  onClick={() => onVoiceEngineChange(engine)}
+                  className={`rounded-xl px-2 py-2 text-center transition-all duration-200 ${
+                    voiceEngine === engine
+                      ? "bg-ink/[0.10] text-ink"
+                      : "bg-ink/[0.03] text-ink-dim hover:bg-ink/[0.06] hover:text-ink"
+                  }`}
+                >
+                  <span className="block text-xs font-medium">{VOICE_ENGINE_META[engine].label}</span>
+                  <span className="block font-mono text-[0.5rem] leading-tight text-ink-faint">
+                    {VOICE_ENGINE_META[engine].hint}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </GlassCard>
+
+          {/* Card 4: Voice */}
+          <GlassCard title="Voice">
+            <div className="flex items-center justify-between mb-2">
+              <span className="font-mono text-[0.55rem] uppercase tracking-wider text-ink-faint">
+                {voiceEngine === "kokoro" ? "Kokoro AI" : voiceEngine === "edge" ? "Edge neural" : "Browser"}
+              </span>
+              <button
+                type="button"
+                onClick={handlePreview}
+                disabled={previewing}
+                title="Hear this voice"
+                className={`inline-flex items-center gap-1.5 rounded-full bg-ink/[0.08] px-3 py-1 font-mono text-[0.55rem] uppercase tracking-widest transition-all duration-200 ${
+                  previewing
+                    ? "cursor-default text-ink"
+                    : "text-ink-faint hover:bg-ink/[0.14] hover:text-ink"
+                }`}
+              >
+                {previewing ? (
+                  <>
+                    <span className="inline-block h-1 w-1 animate-pulse rounded-full bg-white" />
+                    Playing...
+                  </>
+                ) : (
+                  <>
+                    <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor">
+                      <polygon points="2,1 9,5 2,9" />
+                    </svg>
+                    Preview
+                  </>
+                )}
+              </button>
+            </div>
+
+            {voiceEngine === "kokoro" ? (
+              <KokoroVoiceSelect
+                gender={currentGender}
+                selectedVoice={voiceURI}
+                onSelect={onVoiceChange}
+              />
+            ) : voiceEngine === "edge" ? (
+              <select
+                value=""
+                disabled
+                className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none"
+              >
+                <option value="" style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
+                  Auto (matches avatar)
+                </option>
+              </select>
+            ) : (
+              <select
+                value={voiceURI ?? ""}
+                onChange={(e) => onVoiceChange(e.target.value || null)}
+                className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none transition-colors focus:border-ink/[0.16]"
+              >
+                <option value="" style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
+                  Auto (matches avatar)
+                </option>
+                {femaleVoices.length > 0 && (
+                  <optgroup label={`\u2640 Female (${femaleVoices.length})`}>{renderVoiceOptions(femaleVoices)}</optgroup>
+                )}
+                {maleVoices.length > 0 && (
+                  <optgroup label={`\u2642 Male (${maleVoices.length})`}>{renderVoiceOptions(maleVoices)}</optgroup>
+                )}
+                {otherVoices.length > 0 && (
+                  <optgroup label={`Other (${otherVoices.length})`}>{renderVoiceOptions(otherVoices)}</optgroup>
+                )}
+              </select>
+            )}
+          </GlassCard>
+
+          {/* Card 5: Speech */}
+          <GlassCard title="Speech">
+            <label className="block">
+              <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
+                <span>Speech rate</span>
+                <span className="text-ink">{rate.toFixed(2)}x</span>
+              </span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.6}
+                step={0.02}
+                value={rate}
+                onChange={(e) => onRateChange(parseFloat(e.target.value))}
+                className="w-full accent-white"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
+                <span>Output volume</span>
+                <span className="text-ink">{Math.round(volume * 100)}%</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={volume}
+                onChange={(e) => onVolumeChange(parseFloat(e.target.value))}
+                className="w-full accent-white"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
+                <span>Custom prompt</span>
+                {customPrompt && (
+                  <button type="button" onClick={() => onCustomPromptChange("")} className="text-red-400 hover:underline">
+                    Reset
+                  </button>
+                )}
+              </span>
+              <textarea
+                value={customPrompt}
+                onChange={(e) => onCustomPromptChange(e.target.value)}
+                placeholder="Leave empty to use the persona default."
+                rows={3}
+                spellCheck={false}
+                className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-xs leading-relaxed text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-ink/[0.16]"
+              />
+              <p className="mt-1 text-[0.6rem] leading-relaxed text-ink-faint">
+                Override the AI system prompt. Leave empty for persona defaults.
+              </p>
+            </label>
+          </GlassCard>
+
+          {/* Card 6: Interaction */}
+          <GlassCard title="Interaction">
+            <div className="space-y-3">
+              <div>
+                <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">Mic mode</span>
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-ink/[0.08] bg-ink/[0.03] p-1">
+                  {(
+                    [
+                      { value: "toggle", label: "Tap to talk" },
+                      { value: "hold", label: "Hold to talk" },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.value}
+                      type="button"
+                      onClick={() => onMicModeChange(mode.value)}
+                      className={`rounded-lg px-2 py-1.5 text-xs transition-colors ${
+                        micMode === mode.value ? "bg-ink/[0.10] text-ink" : "text-ink-dim hover:text-ink"
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="block">
+                <span className="mb-1.5 flex items-center justify-between font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
+                  <span>Noise gate</span>
+                  <span className="text-ink">{noiseGate.toFixed(2)}</span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.8}
+                  step={0.01}
+                  value={noiseGate}
+                  onChange={(e) => onNoiseGateChange(parseFloat(e.target.value))}
+                  className="w-full accent-white"
+                />
+                <p className="mt-1 text-[0.6rem] leading-relaxed text-ink-faint">
+                  Levels below this are treated as silence. Higher = less sensitive barge-in.
+                </p>
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
+                  Push-to-talk key
+                </span>
+                <select
+                  value={pttKey}
+                  onChange={(e) => onPttKeyChange(e.target.value as PttKey)}
+                  className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none transition-colors focus:border-ink/[0.16]"
+                >
+                  {PTT_KEYS.map((k) => (
+                    <option key={k} value={k} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="flex items-center justify-between rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-3 py-2.5">
+                <span className="text-sm text-ink-dim">Barge-in (interrupt avatar)</span>
+                <PillToggle checked={bargeIn} onToggle={onBargeInChange} />
+              </div>
+            </div>
+          </GlassCard>
+
+          {/* Card 7: Appearance */}
+          <GlassCard title="Appearance">
+            <div className="grid grid-cols-2 gap-2">
+              {COLOR_FIELDS.map((field) => (
+                <label
+                  key={field.key}
+                  className="flex items-center gap-2 rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-2.5 py-1.5"
+                >
+                  <input
+                    type="color"
+                    value={appearance[field.key]}
+                    onChange={(e) => onAppearanceChange({ ...appearance, [field.key]: e.target.value })}
+                    className="h-7 w-8 cursor-pointer rounded border border-ink/[0.12] bg-transparent p-0"
+                    aria-label={`${field.label} color`}
+                  />
+                  <span className="text-xs text-ink-dim">{field.label}</span>
+                </label>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => onAppearanceChange({ ...DEFAULT_APPEARANCE })}
+              className="mt-2 w-full rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-3 py-1.5 text-xs text-ink-dim transition-colors hover:bg-ink/[0.06] hover:text-ink"
+            >
+              Reset colors
+            </button>
+            <div className="flex items-center justify-between rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-3 py-2.5">
+              <span className="text-sm text-ink-dim">Reduced motion</span>
+              <PillToggle checked={reducedMotion} onToggle={onReducedMotionChange} />
+            </div>
+          </GlassCard>
+        </div>
       </div>
     </>
   );
 }
 
-/** Kokoro voice dropdown — shows available voices for the current language. */
+/** Kokoro voice dropdown with language grouping. */
 function KokoroVoiceSelect({
   gender,
   selectedVoice,
@@ -555,16 +614,15 @@ function KokoroVoiceSelect({
   selectedVoice: string | null;
   onSelect: (voice: string | null) => void;
 }) {
-  // Group all Kokoro voices by language
   const allLangs = Object.keys(KOKORO_VOICES);
 
   return (
     <select
       value={selectedVoice ?? ""}
       onChange={(e) => onSelect(e.target.value || null)}
-      className="fx-native-dark w-full rounded-lg border border-line bg-white/[0.04] px-2.5 py-1.5 text-sm text-ink focus:border-cyan/50"
+      className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none transition-colors focus:border-ink/[0.16]"
     >
-      <option value="" className="bg-void-2 text-ink">
+      <option value="" style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
         Auto (matches avatar)
       </option>
       {allLangs.map((lang) => {
@@ -575,12 +633,12 @@ function KokoroVoiceSelect({
         return (
           <optgroup key={lang} label={`${lang} — Kokoro`}>
             {females.map((v) => (
-              <option key={v} value={v} className="bg-void-2 text-ink">
+              <option key={v} value={v} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
                 {v} (female)
               </option>
             ))}
             {males.map((v) => (
-              <option key={v} value={v} className="bg-void-2 text-ink">
+              <option key={v} value={v} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
                 {v} (male)
               </option>
             ))}

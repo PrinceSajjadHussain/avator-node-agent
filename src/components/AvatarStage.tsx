@@ -27,6 +27,7 @@ interface AvatarStageProps {
   appearance: AvatarAppearance;
   reducedMotion: boolean;
   neuralVoice: boolean;
+  voiceEngine: string;
   avatar: AvatarPreset;
   fullscreen?: boolean;
   onModeResolved?: (mode: AvatarMode, fallbackMessage: string | null) => void;
@@ -39,11 +40,11 @@ interface AvatarStageProps {
  * speech without re-rendering this subtree.
  */
 export const AvatarStage = forwardRef<AvatarStageHandle, AvatarStageProps>(function AvatarStage(
-  { state, voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, avatar, fullscreen, onModeResolved },
+  { state, voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, voiceEngine, avatar, fullscreen, onModeResolved },
   ref
 ) {
   const { stageRef, mode, isLoading, loadError, speak, startStream, stopSpeaking, setListening, setThinking, resumeAudio } =
-    useAvatar({ voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, avatar });
+    useAvatar({ voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, voiceEngine, avatar });
 
   useImperativeHandle(
     ref,

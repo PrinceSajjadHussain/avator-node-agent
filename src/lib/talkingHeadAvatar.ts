@@ -3,6 +3,7 @@ import type { AvatarAppearance, AvatarGender, AvatarHandle, AvatarPreset, Emotio
 import { DEFAULT_APPEARANCE, isValidGlbUrl, voiceGender } from "../types";
 import { detectMood } from "./mood";
 import { probeTts, resolveTtsVoice } from "./remoteTts";
+import type { VoiceEngine } from "../types";
 
 const TALKINGHEAD_MODULE_URL = "https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@1.7/modules/talkinghead.mjs";
 
@@ -168,6 +169,8 @@ export interface SpeechPreferences {
   gender?: AvatarGender | null;
   /** Use the server's neural TTS (edge-tts) instead of Web Speech voices. */
   neuralVoice?: boolean;
+  /** TTS engine: "kokoro" | "edge" | "browser". */
+  voiceEngine?: VoiceEngine;
 }
 
 /**
@@ -394,7 +397,7 @@ export async function createRealAvatar(
     const gender = prefs.gender ?? prefs.avatar?.gender ?? null;
     return {
       ttsLang: lang,
-      ttsVoice: resolveTtsVoice(lang, gender),
+      ttsVoice: resolveTtsVoice(lang, gender, prefs.voiceEngine),
       ttsRate: rate ?? prefs.rate ?? 1.02,
       avatarMood: MOOD_BY_EMOTION[mood ?? detectMood(text)] ?? "neutral",
       avatarMute: false,

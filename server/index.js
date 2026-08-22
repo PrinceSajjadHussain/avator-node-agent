@@ -1,6 +1,8 @@
 import express from "express";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
 import dotenv from "dotenv";
 
 import { resolveTextModel, getWorkingModel, chatStream, resolveVisionModel, getWorkingVisionModel } from "./gemini.js";
@@ -98,7 +100,7 @@ app.post("/api/session/init", (req, res) => {
 });
 
 app.post("/api/chat", async (req, res) => {
-  const { sessionId, message, persona, image } = req.body || {};
+  const { sessionId, message, persona, customPrompt, image } = req.body || {};
   if (!sessionId || !message) return res.status(400).json({ error: "sessionId and message are required" });
   if (!getWorkingModel()) return res.status(503).json({ error: "No text model is available." });
 
@@ -114,7 +116,9 @@ app.post("/api/chat", async (req, res) => {
   }
 
   const session = getSession(sessionId);
-  const systemPrompt = PERSONAS[persona] ?? PERSONAS.companion;
+  const systemPrompt = (typeof customPrompt === "string" && customPrompt.trim())
+    ? customPrompt.trim()
+    : (PERSONAS[persona] ?? PERSONAS.companion);
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -145,6 +149,96 @@ app.post("/api/chat", async (req, res) => {
   }
 });
 
+// ─── WebSocket server for real-time chat ─────────────────────────────────────
+
+const server = http.createServer(app);
+
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  if (url.pathname === "/ws/chat") {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  } else {
+    socket.destroy();
+  }
+});
+
+wss.on("connection", (ws) => {
+  ws.on("message", async (raw) => {
+    let data;
+    try {
+      data = JSON.parse(raw.toString());
+    } catch {
+      ws.send(JSON.stringify({ type: "error", message: "Invalid JSON" }));
+      return;
+    }
+
+    if (data.type !== "chat") {
+      ws.send(JSON.stringify({ type: "error", message: "Unknown message type" }));
+      return;
+    }
+
+    const { sessionId, message, persona, customPrompt, image } = data;
+    if (!sessionId || !message) {
+      ws.send(JSON.stringify({ type: "error", message: "sessionId and message are required" }));
+      return;
+    }
+    if (!getWorkingModel()) {
+      ws.send(JSON.stringify({ type: "error", message: "No text model is available." }));
+      return;
+    }
+
+    let imageDataUrl = null;
+    if (image) {
+      if (typeof image !== "string" || !/^data:image\//i.test(image)) {
+        ws.send(JSON.stringify({ type: "error", message: "Invalid image data." }));
+        return;
+      }
+      if (image.length > 8_000_000) {
+        ws.send(JSON.stringify({ type: "error", message: "Image is too large — please use a smaller picture." }));
+        return;
+      }
+      imageDataUrl = image;
+    }
+
+    const session = getSession(sessionId);
+    const systemPrompt = (typeof customPrompt === "string" && customPrompt.trim())
+      ? customPrompt.trim()
+      : (PERSONAS[persona] ?? PERSONAS.companion);
+
+    try {
+      const { text, mood, suggestions } = await chatStream({
+        apiKey: API_KEY,
+        systemPrompt,
+        history: session.history.slice(-16),
+        userMessage: message,
+        image: imageDataUrl,
+        onChunk: (partial) => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: "chunk", text: partial }));
+          }
+        },
+      });
+
+      session.history.push({ role: "user", text: message });
+      session.history.push({ role: "model", text });
+
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "done", text, mood, suggestions }));
+      }
+    } catch (err) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "error", message: err.message || "Unknown error during model call." }));
+      }
+    }
+  });
+});
+
+// ─── Start ───────────────────────────────────────────────────────────────────
+
 async function start() {
   if (!API_KEY) {
     console.error("\n[Hologram] FATAL: GEMINI_API_KEY is not set. Copy .env.example to .env and add your key.\n");
@@ -161,7 +255,6 @@ async function start() {
     process.exit(1);
   }
 
-  // Find a model that accepts images
   const { modelId: visionId, log: visionLog } = await resolveVisionModel(API_KEY, MODEL_CHAIN);
   console.log(
     visionId
@@ -170,13 +263,11 @@ async function start() {
   );
   visionLog.forEach((e) => console.log(`  - ${e.modelId}: ${e.ok ? "OK" : "skip"} (${e.note})`));
 
-  // Start Kokoro sidecar (non-blocking — app works without it)
   startSidecar().catch(() => {});
 
-  app.listen(PORT, () => console.log(`[Hologram] Listening on http://localhost:${PORT}`));
+  server.listen(PORT, () => console.log(`[Hologram] Listening on http://localhost:${PORT}`));
 }
 
-// Graceful shutdown — stop Kokoro sidecar
 function shutdown(signal) {
   console.log(`\n[Hologram] Received ${signal}, shutting down...`);
   stopSidecar();
