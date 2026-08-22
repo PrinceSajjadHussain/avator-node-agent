@@ -5,8 +5,10 @@ export interface ProceduralAvatarHandle {
   setMouthOpen: (v: number) => void;
   setListening: (v: boolean) => void;
   setThinking: (v: boolean) => void;
-  setEmotion: (e: Emotion) => void;
+  setEmotion: (e: Emotion, intensity?: number) => void;
   setAppearance: (a: AvatarAppearance) => void;
+  /** nx/ny normalized -1..1 (x: left/right, y: down/up). Pass null to release gaze. */
+  setGazeTarget: (nx: number | null, ny?: number) => void;
   dispose: () => void;
 }
 
@@ -22,6 +24,12 @@ interface EmotionParams {
   eyeScale: number;
   bobAmp: number;
   breathAmp: number;
+  /** Speed multipliers — how much faster/slower gestures play at full
+   *  intensity of this emotion (e.g. excited/angry breathe & bob faster,
+   *  sad slower). Blended by intensity alongside the magnitude fields
+   *  above so "how strong" and "how fast" move together. */
+  bobFreqMul: number;
+  breathFreqMul: number;
   particleColor: THREE.Color;
 }
 
@@ -38,6 +46,8 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 1,
     breathAmp: 1,
     particleColor: new THREE.Color(0x6ea8ff),
+    bobFreqMul: 1,
+    breathFreqMul: 1,
   },
   happy: {
     mouthX: 1.5,
@@ -51,6 +61,8 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 1.2,
     breathAmp: 1.15,
     particleColor: new THREE.Color(0xa9ccff),
+    bobFreqMul: 1.15,
+    breathFreqMul: 1.1,
   },
   sad: {
     mouthX: 0.72,
@@ -64,6 +76,8 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 0.75,
     breathAmp: 0.8,
     particleColor: new THREE.Color(0x274b6b),
+    bobFreqMul: 0.8,
+    breathFreqMul: 0.75,
   },
   angry: {
     mouthX: 0.85,
@@ -77,6 +91,8 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 1.35,
     breathAmp: 1.3,
     particleColor: new THREE.Color(0xff6a45),
+    bobFreqMul: 1.4,
+    breathFreqMul: 1.35,
   },
   surprised: {
     mouthX: 1.15,
@@ -90,6 +106,8 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 1.1,
     breathAmp: 1.1,
     particleColor: new THREE.Color(0xa9ccff),
+    bobFreqMul: 1.2,
+    breathFreqMul: 1.15,
   },
   thinking: {
     mouthX: 0.95,
@@ -103,6 +121,42 @@ const EMOTION_PARAMS: Record<Emotion, EmotionParams> = {
     bobAmp: 0.9,
     breathAmp: 0.9,
     particleColor: new THREE.Color(0xb98bff),
+    bobFreqMul: 0.9,
+    breathFreqMul: 0.9,
+  },
+  excited: {
+    // A punchier, faster variant of "happy" — wider mouth, brighter glow,
+    // bigger bob/breath amplitude so idle motion reads as more energetic.
+    mouthX: 1.65,
+    mouthY: 0.55,
+    mouthEmissive: new THREE.Color(0xc9e2ff),
+    mouthEmissiveIntensity: 0.85,
+    skinEmissive: new THREE.Color(0x224a80),
+    skinEmissiveIntensity: 0.9,
+    headPitch: -0.08,
+    eyeScale: 1.15,
+    bobAmp: 1.6,
+    breathAmp: 1.4,
+    particleColor: new THREE.Color(0xc9e2ff),
+    bobFreqMul: 1.6,
+    breathFreqMul: 1.5,
+  },
+  confused: {
+    // Tilted, slightly asymmetric-reading mouth and dimmer glow — visually
+    // distinct from "thinking" (which is calmer/more settled).
+    mouthX: 0.8,
+    mouthY: -0.05,
+    mouthEmissive: new THREE.Color(0xd9a94a),
+    mouthEmissiveIntensity: 0.35,
+    skinEmissive: new THREE.Color(0x3a2a10),
+    skinEmissiveIntensity: 0.5,
+    headPitch: 0.05,
+    eyeScale: 0.98,
+    bobAmp: 0.85,
+    breathAmp: 0.85,
+    particleColor: new THREE.Color(0xd9a94a),
+    bobFreqMul: 0.95,
+    breathFreqMul: 0.95,
   },
 };
 
@@ -258,17 +312,45 @@ export function createProceduralAvatar(
   let listening = false;
   let thinking = false;
   let emotion: Emotion = "neutral";
+  let emotionIntensity = 1;
   let emotionK = 0;
+  let bobPhase = 0;
+  let breathPhase = 0;
   let blinkT = 0;
   let nextBlinkAt = 2 + Math.random() * 3;
   let lookT = 0;
   let nextLookAt = 3 + Math.random() * 4;
   let lookYaw = 0;
   let lookYawTarget = 0;
+  // ---- gaze tracking (cursor / detected face) ----
+  // When active, overrides the idle random look-around above so the avatar
+  // visibly tracks a point instead of glancing around on its own timer.
+  let gazeActive = false;
+  let gazeYawTarget = 0;
+  let gazePitchTarget = 0;
+  let gazeYaw = 0;
+  let gazePitch = 0;
   const tmpColor = new THREE.Color();
   const clock = new THREE.Clock();
   let rafId = 0;
   let disposed = false;
+
+  // ---- idle micro-expressions ----
+  // Breathing isn't perfectly metronomic: rate and depth drift slowly so the
+  // avatar reads as alive rather than looped. A slow two-oscillator drift
+  // keeps it smooth without ever repeating on a fixed period.
+  let breathRateDrift = 0;
+  let breathDepthDrift = 0;
+  // Eye-widen "brow" accent: a brief, subtle widening of the eyes that reads
+  // as an eyebrow raise on a rig with no brow mesh. Fires occasionally while
+  // idle, never while speaking/listening/thinking (would read as distracting).
+  let browT = 0;
+  let nextBrowAt = 5 + Math.random() * 7;
+  let browPulse = 0; // 0..1, eases in/out
+  let browPulseDir = 0;
+  // Occasional double-blink: after a normal blink, small chance of a quick
+  // second blink shortly after — a common natural micro-pattern.
+  let pendingDoubleBlinkAt: number | null = null;
 
   function setMouthOpen(v: number) {
     targetMouthOpen = Math.max(0, Math.min(1, v));
@@ -279,9 +361,27 @@ export function createProceduralAvatar(
   function setThinking(v: boolean) {
     thinking = v;
   }
-  function setEmotion(e: Emotion) {
+  function setEmotion(e: Emotion, intensity = 1) {
     emotion = e;
+    emotionIntensity = Math.max(0, Math.min(1, intensity));
   }
+  function setGazeTarget(nx: number | null, ny = 0) {
+    if (nx === null) {
+      gazeActive = false;
+      gazeYawTarget = 0;
+      gazePitchTarget = 0;
+      return;
+    }
+    gazeActive = true;
+    // Clamp and scale down so the head doesn't snap fully toward extreme
+    // cursor positions near the edge of the stage — reads as tracking
+    // rather than a rigid puppet.
+    const cx = Math.max(-1, Math.min(1, nx));
+    const cy = Math.max(-1, Math.min(1, ny));
+    gazeYawTarget = cx * 0.42;
+    gazePitchTarget = -cy * 0.28;
+  }
+
   function setAppearance(a: AvatarAppearance) {
     appearance = a;
     skinMat.color.set(a.skin);
@@ -311,7 +411,12 @@ export function createProceduralAvatar(
 
     const engaged = listening || thinking || mouthOpen > 0.06;
 
-    const targetK = emotion === "neutral" ? 0 : 1;
+    // Blend target is scaled by intensity rather than always snapping to 1
+    // — a low-intensity emotion settles at a partial mix of neutral/full
+    // params instead of the avatar discretely swapping poses. Gesture
+    // speed (breath/bob rate below) rides on the same `k`, so it scales
+    // together with expression magnitude instead of separately.
+    const targetK = emotion === "neutral" ? 0 : emotionIntensity;
     emotionK += (targetK - emotionK) * Math.min(1, dt * 5);
     const n = EMOTION_PARAMS.neutral;
     const p = EMOTION_PARAMS[emotion];
@@ -322,6 +427,8 @@ export function createProceduralAvatar(
     const eyeScale = n.eyeScale + (p.eyeScale - n.eyeScale) * k;
     const bobAmp = n.bobAmp + (p.bobAmp - n.bobAmp) * k;
     const breathAmp = n.breathAmp + (p.breathAmp - n.breathAmp) * k;
+    const bobFreqMul = n.bobFreqMul + (p.bobFreqMul - n.bobFreqMul) * k;
+    const breathFreqMul = n.breathFreqMul + (p.breathFreqMul - n.breathFreqMul) * k;
     const mouthInt = n.mouthEmissiveIntensity + (p.mouthEmissiveIntensity - n.mouthEmissiveIntensity) * k;
     const skinInt = n.skinEmissiveIntensity + (p.skinEmissiveIntensity - n.skinEmissiveIntensity) * k;
 
@@ -338,8 +445,10 @@ export function createProceduralAvatar(
     tmpColor.lerpColors(n.particleColor, p.particleColor, k);
     particleMat.color.copy(tmpColor);
 
-    // idle head turning: occasionally look to a side, then drift back
-    if (!engaged) {
+    // idle head turning: occasionally look to a side, then drift back.
+    // Suppressed while a gaze target (cursor/face) is active, since that
+    // takes over head yaw/pitch directly below.
+    if (!engaged && !gazeActive) {
       lookT += dt;
       if (lookT > nextLookAt) {
         lookT = 0;
@@ -348,17 +457,41 @@ export function createProceduralAvatar(
       } else if (Math.random() < 0.012) {
         lookYawTarget = 0;
       }
-    } else {
+    } else if (!gazeActive) {
       lookT = 0;
       lookYawTarget = 0;
     }
     lookYaw += (lookYawTarget - lookYaw) * Math.min(1, dt * 2.2);
 
-    // idle bob + sway
-    group.position.y = Math.sin(t * 0.9) * 0.02 * bobAmp * amp;
+    // gaze tracking: eases toward the target yaw/pitch a bit faster than
+    // idle look-around so it reads as responsive rather than lazy, but
+    // still not instant (avoids a robotic snap-to-cursor feel).
+    gazeYaw += (gazeYawTarget - gazeYaw) * Math.min(1, dt * 4.5);
+    gazePitch += (gazePitchTarget - gazePitch) * Math.min(1, dt * 4.5);
+
+    // idle bob + sway. Uses an accumulated phase (rather than t*freq
+    // directly) so bobFreqMul changing mid-animation as emotionK blends
+    // never causes a phase jump — the oscillator just speeds up/slows
+    // down smoothly, same as the amplitude does.
+    bobPhase += dt * 0.9 * bobFreqMul * amp;
+    group.position.y = Math.sin(bobPhase) * 0.02 * bobAmp * amp;
     group.rotation.y = Math.sin(t * 0.35) * 0.08 * amp;
-    head.rotation.x = Math.sin(t * 0.5) * 0.03 * amp + headPitch + lookYaw * 0.18;
-    head.rotation.y = lookYaw;
+    const effectiveYaw = gazeActive ? gazeYaw : lookYaw;
+    head.rotation.x = Math.sin(t * 0.5) * 0.03 * amp + headPitch + effectiveYaw * 0.18 + (gazeActive ? gazePitch : 0);
+    head.rotation.y = effectiveYaw;
+    // subtle eye-only counter-shift on top of head rotation, like real gaze
+    // where the eyes lead a head turn — cheap since the eyes are separate
+    // meshes on this rig rather than a single face texture.
+    const eyeGazeX = gazeActive ? gazeYawTarget * 0.6 : 0;
+    const eyeGazeY = gazeActive ? -gazePitchTarget * 0.5 : 0;
+    eyeL.position.x = -0.27 + eyeGazeX * 0.06;
+    eyeR.position.x = 0.27 + eyeGazeX * 0.06;
+    eyeL.position.y = 1.22 + eyeGazeY * 0.04;
+    eyeR.position.y = 1.22 + eyeGazeY * 0.04;
+    lidL.position.x = eyeL.position.x;
+    lidR.position.x = eyeR.position.x;
+    lidL.position.y = eyeL.position.y + 0.02;
+    lidR.position.y = eyeR.position.y + 0.02;
 
     const leanTarget = listening ? 0.06 : 0;
     group.rotation.x += (leanTarget - group.rotation.x) * 0.05;
@@ -369,25 +502,71 @@ export function createProceduralAvatar(
       head.rotation.z *= 0.9;
     }
 
-    // subtle breathing: shoulders rise and expand slowly
-    const breath = Math.sin(t * 1.35);
-    shoulders.scale.y = SHOULDER_BASE_SCALE.y * (1 + breath * 0.03 * breathAmp * amp);
-    shoulders.scale.x = SHOULDER_BASE_SCALE.x * (1 + breath * 0.015 * breathAmp * amp);
-    shoulders.scale.z = SHOULDER_BASE_SCALE.z * (1 + breath * 0.012 * breathAmp * amp);
-    shoulders.position.y = -0.15 + breath * 0.01 * breathAmp * amp;
+    // subtle breathing: shoulders rise and expand slowly, with slow drift in
+    // rate and depth so it never reads as a perfectly looping animation
+    breathRateDrift += dt * 0.05;
+    breathDepthDrift += dt * 0.037;
+    const breathRate = 1.35 + Math.sin(breathRateDrift) * 0.12;
+    const breathDepthMul = 1 + Math.sin(breathDepthDrift) * 0.22;
+    // Same accumulated-phase approach as bobPhase above, so breathFreqMul
+    // (emotion-driven "how fast is it breathing") blends smoothly too.
+    breathPhase += dt * breathRate * breathFreqMul;
+    const breath = Math.sin(breathPhase);
+    shoulders.scale.y = SHOULDER_BASE_SCALE.y * (1 + breath * 0.03 * breathAmp * breathDepthMul * amp);
+    shoulders.scale.x = SHOULDER_BASE_SCALE.x * (1 + breath * 0.015 * breathAmp * breathDepthMul * amp);
+    shoulders.scale.z = SHOULDER_BASE_SCALE.z * (1 + breath * 0.012 * breathAmp * breathDepthMul * amp);
+    shoulders.position.y = -0.15 + breath * 0.01 * breathAmp * breathDepthMul * amp;
 
     mouthOpen += (targetMouthOpen - mouthOpen) * 0.35;
     mouth.scale.x = mouthX;
     mouth.scale.y = 1 + mouthOpen * 6 + mouthY * 1.2;
     mouth.position.y = 0.92 - mouthOpen * 0.05 - mouthY * 0.09;
 
-    eyeL.scale.setScalar(eyeScale);
-    eyeR.scale.setScalar(eyeScale);
+    // brow-raise accent: only while genuinely idle, so it never competes
+    // with speaking/listening/thinking motion
+    if (!engaged) {
+      browT += dt;
+      if (browPulseDir === 0 && browT > nextBrowAt) {
+        browT = 0;
+        nextBrowAt = 6 + Math.random() * 9;
+        browPulseDir = 1;
+      }
+      if (browPulseDir === 1) {
+        browPulse += dt * 3.2;
+        if (browPulse >= 1) {
+          browPulse = 1;
+          browPulseDir = -1;
+        }
+      } else if (browPulseDir === -1) {
+        browPulse -= dt * 1.6;
+        if (browPulse <= 0) {
+          browPulse = 0;
+          browPulseDir = 0;
+        }
+      }
+    } else {
+      browPulseDir = 0;
+      browPulse = Math.max(0, browPulse - dt * 4);
+    }
+    const browEase = browPulse * browPulse * (3 - 2 * browPulse); // smoothstep
+    const browEyeScale = eyeScale * (1 + browEase * 0.12 * amp);
+    eyeL.scale.setScalar(browEyeScale);
+    eyeR.scale.setScalar(browEyeScale);
+    // pairs with a very slight head lift, like a real brow raise
+    head.position.y = 1.15 + browEase * 0.012 * amp;
 
     blinkT += dt;
     if (blinkT > nextBlinkAt) {
       blinkT = 0;
       nextBlinkAt = 2.5 + Math.random() * 3.5;
+      doBlink();
+      // ~22% chance of a natural quick double-blink shortly after
+      if (Math.random() < 0.22) {
+        pendingDoubleBlinkAt = t + 0.18 + Math.random() * 0.12;
+      }
+    }
+    if (pendingDoubleBlinkAt !== null && t >= pendingDoubleBlinkAt) {
+      pendingDoubleBlinkAt = null;
       doBlink();
     }
 
@@ -417,5 +596,5 @@ export function createProceduralAvatar(
     if (renderer.domElement.parentNode === container) container.removeChild(renderer.domElement);
   }
 
-  return { setMouthOpen, setListening, setThinking, setEmotion, setAppearance, dispose };
+  return { setMouthOpen, setListening, setThinking, setEmotion, setAppearance, setGazeTarget, dispose };
 }

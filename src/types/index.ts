@@ -52,7 +52,7 @@ export type TimelineEntry =
 export type AvatarMode = "real" | "procedural";
 
 /** Emotional tone of the avatar, usually derived from the agent's reply. */
-export type Emotion = "neutral" | "happy" | "sad" | "angry" | "surprised" | "thinking";
+export type Emotion = "neutral" | "happy" | "sad" | "angry" | "surprised" | "thinking" | "excited" | "confused";
 
 /** Colors for the avatar's appearance (skin, hair, outfit, eyes) as hex strings. */
 export interface AvatarAppearance {
@@ -92,7 +92,7 @@ export function parsePttKey(key: string): { code: string; ctrl: boolean; alt: bo
  * appended has finished speaking.
  */
 export interface SpeechStreamHandle {
-  append: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null }) => void;
+  append: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null; intensity?: number }) => void;
   done: Promise<void>;
   abort: () => void;
 }
@@ -102,12 +102,31 @@ export interface AvatarHandle {
   setListening: (v: boolean) => void;
   setThinking: (v: boolean) => void;
   setMouthOpen: (v: number) => void;
-  setEmotion: (e: Emotion) => void;
+  /** intensity (0..1, default 1) blends how strongly the emotion reads —
+   *  gesture speed and expression magnitude scale together with it,
+   *  rather than the avatar snapping discretely between fixed poses. */
+  setEmotion: (e: Emotion, intensity?: number) => void;
   setAppearance: (a: AvatarAppearance) => void;
   startStream: (opts?: { lang?: SttLang }) => SpeechStreamHandle;
-  speak: (text: string, opts?: { rate?: number; lang?: SttLang; mood?: Emotion | null }) => Promise<void>;
+  speak: (text: string, opts?: { rate?: number; lang?: SttLang; mood?: Emotion | null; intensity?: number }) => Promise<void>;
   stopSpeaking: () => void;
+  /**
+   * Barge-in polish: temporarily lower speaking volume (0-1 multiplier on
+   * top of the user's own volume setting) instead of an instant hard cut,
+   * while the app is still confirming whether the user really started
+   * talking. Call restoreSpeaking() if it turns out to be a false alarm.
+   * No-ops safely on engines that can't control in-flight audio volume.
+   */
+  duckSpeaking: (factor: number) => void;
+  restoreSpeaking: () => void;
   resumeAudio: () => void;
+  /**
+   * Gaze tracking: nx/ny are normalized -1..1 offsets from center (e.g. of
+   * the avatar stage, or of a detected face in a webcam frame). Pass null
+   * to release the gaze and let the avatar fall back to its own idle-look
+   * behavior. Implementations should no-op safely if gaze isn't supported.
+   */
+  setGazeTarget: (nx: number | null, ny?: number) => void;
   dispose: () => void;
 }
 

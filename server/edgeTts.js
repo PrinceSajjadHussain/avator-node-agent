@@ -82,7 +82,7 @@ function parseServerDate(dateHeader) {
 }
 
 /** Opens the WebSocket, speaks `text`, resolves with audio + boundaries. */
-function openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds }) {
+function openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds, innerSsml }) {
   return new Promise((resolve, reject) => {
     const connectionId = crypto.randomUUID().replaceAll("-", "");
     const ws = new WebSocket(
@@ -158,9 +158,13 @@ function openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds }) {
       );
 
       const requestId = crypto.randomUUID().replaceAll("-", "");
+      // If innerSsml is provided, it's already-built markup (word text plus
+      // <emphasis>/<break> tags for prosody) and must NOT be re-escaped —
+      // only the plain-text path below needs escaping.
+      const body = innerSsml != null ? innerSsml : escapeXml(text);
       const ssml =
         `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>` +
-        `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='${volume}'>${escapeXml(text)}` +
+        `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='${volume}'>${body}` +
         `</prosody></voice></speak>`;
       ws.send(
         `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\n` +
@@ -242,10 +246,18 @@ function openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds }) {
  * @param {string} [options.rate] e.g. "+0%", "+15%", "-10%"
  * @param {string} [options.pitch] e.g. "+0Hz"
  * @param {string} [options.volume] e.g. "+0%"
+ * @param {string} [options.innerSsml] Pre-built, already-escaped SSML markup
+ *   to use as the <prosody> body instead of plain `text` — lets callers add
+ *   per-segment <emphasis>/<break> tags for prosody-aware delivery. When
+ *   given, word-boundary metadata still refers to the underlying words, so
+ *   `text` should still be the plain-text equivalent for logging/fallback.
  */
-export async function synthesize(text, { voice = "en-US-JennyNeural", rate = "+0%", pitch = "+0Hz", volume = "+0%" } = {}) {
+export async function synthesize(
+  text,
+  { voice = "en-US-JennyNeural", rate = "+0%", pitch = "+0Hz", volume = "+0%", innerSsml = null } = {}
+) {
   const attempt = (skewSeconds) =>
-    openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds });
+    openAndSynthesize({ text, voice, rate, pitch, volume, skewSeconds, innerSsml });
 
   try {
     return await attempt(0);

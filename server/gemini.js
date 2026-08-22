@@ -300,3 +300,50 @@ export async function chat({ apiKey, systemPrompt, history, userMessage, image =
   }
   return parseReplyTags(text.trim());
 }
+
+// ─── Embeddings (semantic retrieval for RAG knowledge grounding) ────────────────
+const EMBEDDING_MODEL = "text-embedding-004";
+
+/**
+ * Embeds a batch of text strings with Gemini's embedding model.
+ * Returns an array of number[] vectors, one per input string, in order.
+ * Batches are chunked to stay under the API's per-request item limit.
+ */
+export async function embedTexts(apiKey, texts, taskType = "RETRIEVAL_DOCUMENT") {
+  if (!apiKey) throw new Error("No API key configured for embeddings.");
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+
+  const BATCH_SIZE = 100;
+  const vectors = [];
+  for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+    const batch = texts.slice(i, i + BATCH_SIZE);
+    const res = await fetch(
+      `${GEMINI_BASE}/${EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          requests: batch.map((text) => ({
+            model: `models/${EMBEDDING_MODEL}`,
+            content: { parts: [{ text: String(text).slice(0, 8000) }] },
+            taskType,
+          })),
+        }),
+      }
+    );
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`Gemini embedding error ${res.status}: ${body.slice(0, 300)}`);
+    }
+    const data = await res.json();
+    const embeddings = data.embeddings ?? [];
+    for (const e of embeddings) vectors.push(e.values ?? []);
+  }
+  return vectors;
+}
+
+/** Convenience wrapper for embedding a single query string. */
+export async function embedQuery(apiKey, text) {
+  const [vector] = await embedTexts(apiKey, [text], "RETRIEVAL_QUERY");
+  return vector ?? [];
+}

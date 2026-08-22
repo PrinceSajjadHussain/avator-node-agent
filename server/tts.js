@@ -61,6 +61,76 @@ function parseSsml(ssml) {
   return { marks, words };
 }
 
+function escapeXmlText(s) {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+/**
+ * Prosody-aware SSML builder: reads punctuation/casing cues out of the
+ * already-tokenized `words` array and emits real SSML markup — <emphasis>
+ * around exclaimed or ALL-CAPS words, and <break> pauses after em dashes,
+ * ellipses, and (shorter) commas/semicolons — instead of flat, uniformly
+ * delivered text. Word text itself is escaped here since callers must not
+ * double-escape when this is used as pre-built `innerSsml`.
+ *
+ * Marks are preserved in-place (immediately before the word they preceded
+ * in the original SSML) so timepoint alignment in buildTimepoints() is
+ * unaffected by the added tags.
+ */
+function buildProsodySsml(marks, words) {
+  // markBeforeWord[i] = list of mark names that appeared right before words[i]
+  const markBeforeWord = new Map();
+  // Reconstruct: marks[] is in document order; since parseSsml() replaces
+  // each <mark> with a literal space, mark order matches word order 1:1
+  // for the common case (one mark per word). We rely on that same
+  // assumption buildTimepoints() already makes.
+  for (let i = 0; i < marks.length && i < words.length; i++) {
+    const list = markBeforeWord.get(i) ?? [];
+    list.push(marks[i]);
+    markBeforeWord.set(i, list);
+  }
+
+  const CAPS_WORD_RE = /^[A-Z]{2,}[!?.,;:]*$/;
+  const parts = [];
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i];
+    const marksHere = markBeforeWord.get(i);
+    if (marksHere) {
+      for (const m of marksHere) parts.push(`<mark name='${m}'/>`);
+    }
+
+    const strippedTrailing = raw.replace(/[!?.,;:—-]+$/, "");
+    const isShout = CAPS_WORD_RE.test(raw) && strippedTrailing.length > 1;
+    const endsExclaim = /!+$/.test(raw);
+    const endsEllipsis = /\.{3}$|…$/.test(raw);
+    const endsEmDash = /—$|--$/.test(raw);
+    const endsComma = /,$/.test(raw);
+    const endsSemiColon = /[;:]$/.test(raw);
+
+    const text = escapeXmlText(raw);
+    if (isShout || endsExclaim) {
+      parts.push(`<emphasis level="strong">${text}</emphasis>`);
+    } else {
+      parts.push(text);
+    }
+
+    // Pauses roughly matched to how a person actually reads the punctuation.
+    if (endsEllipsis) parts.push(`<break time="450ms"/>`);
+    else if (endsEmDash) parts.push(`<break time="300ms"/>`);
+    else if (endsExclaim) parts.push(`<break time="200ms"/>`);
+    else if (endsSemiColon) parts.push(`<break time="220ms"/>`);
+    else if (endsComma) parts.push(`<break time="150ms"/>`);
+
+    parts.push(" ");
+  }
+  return parts.join("").trim();
+}
+
 function toRateString(speakingRate) {
   const rate = typeof speakingRate === "number" && Number.isFinite(speakingRate) ? speakingRate : 1;
   if (rate === 1) return "+0%";
@@ -171,7 +241,19 @@ async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks
     }
   }
 
-  const speed = typeof speakingRate === "number" && Number.isFinite(speakingRate) ? speakingRate : 1;
+  const baseSpeed = typeof speakingRate === "number" && Number.isFinite(speakingRate) ? speakingRate : 1;
+  // Kokoro has no SSML, so per-word emphasis/pauses aren't possible here —
+  // per-segment stitching would need real WAV splicing, which isn't worth
+  // the fragility. The one honest signal we CAN apply utterance-wide is a
+  // small rate nudge: text with a lot of exclamations reads a touch faster
+  // and more energetic; text with ellipses/em dashes reads a touch slower.
+  const exclaimCount = (text.match(/!/g) || []).length;
+  const pauseCount = (text.match(/(\.{3}|…|—|--)/g) || []).length;
+  const wordCount = Math.max(1, words.length);
+  const exclaimRatio = exclaimCount / wordCount;
+  const pauseRatio = pauseCount / wordCount;
+  const prosodyNudge = Math.max(-0.08, Math.min(0.08, exclaimRatio * 0.35 - pauseRatio * 0.4));
+  const speed = Math.max(0.6, Math.min(1.6, baseSpeed + prosodyNudge));
 
   const result = await kokoro.synthesize(text, kokoroVoice, kokoroLangPrefix, speed);
 
@@ -189,15 +271,19 @@ async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks
 }
 
 /**
- * Synthesize with Edge TTS (existing behavior).
+ * Synthesize with Edge TTS. Prosody-aware: punctuation and emphasis cues
+ * from the source text are translated into real SSML <emphasis>/<break>
+ * tags (see buildProsodySsml) so delivery isn't perfectly flat.
  */
-async function synthesizeWithEdge(text, voice, speakingRate) {
+async function synthesizeWithEdge(text, voice, speakingRate, marks, words) {
   const rateStr = toRateString(speakingRate);
+  const innerSsml = words && words.length ? buildProsodySsml(marks || [], words) : null;
   const { audio, boundaries } = await edgeSynthesize(text, {
     voice: voice || "en-US-JennyNeural",
     rate: rateStr,
     volume: "+0%",
     pitch: "+0Hz",
+    innerSsml,
   });
   return { audio, boundaries };
 }
@@ -224,6 +310,10 @@ export async function handleTts(req, res) {
     FALLBACK_VOICES[langPrefix] ||
     (languageCode === "ur-PK" ? "ur-PK-AsadNeural" : "en-US-JennyNeural");
 
+  console.log(
+    `[tts] request engine=${engine} lang=${languageCode} voice=${requestedVoice || "(auto)"} words=${words.length} kokoroHealthy=${kokoro.isHealthy()}`
+  );
+
   // --- Try Kokoro first (when engine is "auto" or "kokoro") ---
   if (engine === "kokoro" || engine === "auto") {
     if (kokoro.isHealthy()) {
@@ -237,6 +327,7 @@ export async function handleTts(req, res) {
           words
         );
         if (result.audioBase64 && result.audioBase64.length > 0) {
+          console.log(`[tts] engine=kokoro OK voice=${result.voice} bytes=${result.audioBase64.length}`);
           return res.json({
             audioContent: result.audioBase64,
             timepoints: result.timepoints,
@@ -245,24 +336,30 @@ export async function handleTts(req, res) {
             voice: result.voice,
           });
         }
+        console.warn("[tts] engine=kokoro returned empty audio, falling back to Edge TTS");
       } catch (err) {
-        console.warn(`[Hologram] Kokoro failed (${err.message}), falling back to Edge TTS`);
+        console.warn(`[tts] engine=kokoro FAILED (${err.message}), falling back to Edge TTS`);
         if (engine === "kokoro") {
           // Explicit Kokoro request — don't silently fall back
           return res.status(502).json({ error: `Kokoro TTS failed: ${err.message}` });
         }
       }
     } else if (engine === "kokoro") {
+      console.warn("[tts] engine=kokoro requested but sidecar is unhealthy");
       return res.status(503).json({ error: "Kokoro sidecar is not available" });
+    } else {
+      console.log("[tts] kokoro unhealthy, using Edge TTS");
     }
   }
 
   // --- Edge TTS fallback ---
   try {
-    const { audio, boundaries } = await synthesizeWithEdge(words.join(" "), edgeVoice, audioConfig.speakingRate);
+    const { audio, boundaries } = await synthesizeWithEdge(words.join(" "), edgeVoice, audioConfig.speakingRate, marks, words);
     if (!audio.length) {
+      console.error("[tts] engine=edge returned no audio");
       return res.status(502).json({ error: "Edge TTS returned no audio" });
     }
+    console.log(`[tts] engine=edge OK voice=${edgeVoice} bytes=${audio.length}`);
 
     let audioDurationSec = 0;
     const last = boundaries.length ? boundaries[boundaries.length - 1] : null;

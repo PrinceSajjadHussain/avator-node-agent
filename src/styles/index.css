@@ -21,6 +21,10 @@
     --aera-border-strong: rgba(255,255,255,0.12);
     --aera-glass-bg: rgba(20,20,23,0.72);
     --aera-glass-border: rgba(255,255,255,0.06);
+    /* Backdrop-filter saturation for glass panels. Kept high in dark mode
+       since the void behind the panel has little saturated color to bleed
+       through. Light mode overrides this — see below. */
+    --aera-glass-saturate: 1.5;
   }
 
   [data-theme="light"] {
@@ -33,8 +37,16 @@
     --aera-ink-faint-o: 0.55;
     --aera-border: rgba(0,0,0,0.08);
     --aera-border-strong: rgba(0,0,0,0.18);
-    --aera-glass-bg: rgba(255,255,255,0.80);
+    /* More opaque than dark mode's glass-bg: on a light background the
+       avatar sitting behind the panel is much more saturated than the
+       page itself, so a translucent panel lets its color (and the text
+       sitting on top of it) bleed through and lose contrast. */
+    --aera-glass-bg: rgba(255,255,255,0.94);
     --aera-glass-border: rgba(0,0,0,0.10);
+    /* Backdrop saturate(1.5) amplifies whatever color is behind the panel.
+       In light mode that's the avatar's clothing, which produced a
+       visible colored blob under the chat transcript — turn it off. */
+    --aera-glass-saturate: 1;
   }
 
   select,

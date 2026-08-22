@@ -2,6 +2,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatTurn, Emotion, PersonaId } from "../types";
 
 const HISTORY_KEY = "aera_chat_history_v1";
+const DEVICE_ID_KEY = "aera_device_id_v1";
+
+/** Stable per-browser id used only to key long-term memory facts on the
+ *  server (see server/memory.js) — not an auth system, just lets the
+ *  server recognize "the same person" across sessions/reloads. */
+function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY);
+    if (existing) return existing;
+    const id =
+      (crypto as { randomUUID?: () => string }).randomUUID?.() ??
+      `dev_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+    localStorage.setItem(DEVICE_ID_KEY, id);
+    return id;
+  } catch {
+    return `dev_${Math.random().toString(36).slice(2)}`;
+  }
+}
 
 /** Matches the trailing "[mood: ...]" tag the model appends per the system prompt. */
 const MOOD_TAG_RE = /\n?\[mood:\s*(?:neutral|happy|sad|angry|surprised|thinking)\]\s*$/i;
@@ -58,8 +76,10 @@ export interface SendMessageOptions {
 export interface UseChatResult {
   history: ChatTurn[];
   sessionId: string;
+  deviceId: string;
   logTurn: (role: ChatTurn["role"], text: string) => void;
   clearHistory: () => void;
+  forgetMemory: () => void;
   initSession: () => Promise<void>;
   sendMessage: (message: string, opts?: SendMessageOptions) => Promise<ChatApiResult>;
 }
@@ -82,6 +102,7 @@ function buildWsUrl(): string {
  */
 export function useChat(): UseChatResult {
   const sessionIdRef = useRef(`sess_${Math.random().toString(36).slice(2)}`);
+  const deviceIdRef = useRef(getOrCreateDeviceId());
   const [history, setHistory] = useState<ChatTurn[]>(() => loadHistory());
   const historyRef = useRef(history);
   historyRef.current = history;
@@ -145,6 +166,12 @@ export function useChat(): UseChatResult {
     }).catch(() => {});
   }, []);
 
+  /** Forgets the long-term memory facts stored about this device (not the
+   *  in-conversation transcript — see clearHistory for that). */
+  const forgetMemory = useCallback(() => {
+    fetch(`/api/memory/${encodeURIComponent(deviceIdRef.current)}`, { method: "DELETE" }).catch(() => {});
+  }, []);
+
   const initSession = useCallback(async () => {
     const turns = historyRef.current;
     if (!turns.length) return;
@@ -173,6 +200,7 @@ export function useChat(): UseChatResult {
             persona: opts.persona ?? "companion",
             customPrompt: opts.customPrompt || undefined,
             image: opts.image ?? undefined,
+            deviceId: deviceIdRef.current,
           }),
         });
         if (!res.ok) {
@@ -299,6 +327,7 @@ export function useChat(): UseChatResult {
             persona: opts.persona ?? "companion",
             customPrompt: opts.customPrompt || undefined,
             image: opts.image ?? undefined,
+            deviceId: deviceIdRef.current,
           })
         );
 
@@ -324,5 +353,14 @@ export function useChat(): UseChatResult {
     [sendViaWs, sendViaSSE]
   );
 
-  return { history, sessionId: sessionIdRef.current, logTurn, clearHistory, initSession, sendMessage };
+  return {
+    history,
+    sessionId: sessionIdRef.current,
+    deviceId: deviceIdRef.current,
+    logTurn,
+    clearHistory,
+    forgetMemory,
+    initSession,
+    sendMessage,
+  };
 }

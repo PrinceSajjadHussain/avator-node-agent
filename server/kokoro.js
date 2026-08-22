@@ -41,6 +41,9 @@ export async function startSidecar() {
 
   const script = path.join(__dirname, "kokoro_server.py");
   console.log(`[Kokoro] Starting sidecar: ${PYTHON_CMD} ${script} --port ${KOKORO_PORT}`);
+  if (!process.env.HF_TOKEN) {
+    console.warn("[Kokoro] HF_TOKEN not set in .env — Hugging Face downloads will be rate-limited/unauthenticated.");
+  }
 
   proc = spawn(PYTHON_CMD, [script, "--port", String(KOKORO_PORT)], {
     cwd: __dirname,

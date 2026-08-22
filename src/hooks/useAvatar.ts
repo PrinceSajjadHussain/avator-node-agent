@@ -39,6 +39,8 @@ export interface UseAvatarResult {
   speak: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null }) => Promise<void>;
   startStream: (opts?: { lang?: SttLang }) => SpeechStreamHandle;
   stopSpeaking: () => void;
+  duckSpeaking: (factor: number) => void;
+  restoreSpeaking: () => void;
   setListening: (v: boolean) => void;
   setThinking: (v: boolean) => void;
   resumeAudio: () => void;
@@ -109,6 +111,36 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
     avatarRef.current?.setAppearance(options.appearance);
   }, [options.appearance]);
 
+  // Gaze tracking: while the cursor is over the avatar stage, the
+  // avatar's eyes/head follow it; on leave (or when reduced motion is
+  // requested) it releases back to the engine's own idle-look behavior.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (optionsRef.current.reducedMotion) return;
+
+    const handleMove = (e: PointerEvent) => {
+      if (optionsRef.current.reducedMotion) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+      avatarRef.current?.setGazeTarget(nx, ny);
+    };
+    const handleLeave = () => {
+      avatarRef.current?.setGazeTarget(null);
+    };
+
+    el.addEventListener("pointermove", handleMove);
+    el.addEventListener("pointerleave", handleLeave);
+    return () => {
+      el.removeEventListener("pointermove", handleMove);
+      el.removeEventListener("pointerleave", handleLeave);
+      avatarRef.current?.setGazeTarget(null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [options.reducedMotion, avatarKey]);
+
   const speak = useCallback((text: string, opts: { lang?: SttLang; mood?: Emotion | null } = {}) => {
     if (!avatarRef.current) return Promise.resolve();
     return avatarRef.current.speak(text, { ...opts, rate: optionsRef.current.rate });
@@ -123,6 +155,14 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
     avatarRef.current?.stopSpeaking();
   }, []);
 
+  const duckSpeaking = useCallback((factor: number) => {
+    avatarRef.current?.duckSpeaking(factor);
+  }, []);
+
+  const restoreSpeaking = useCallback(() => {
+    avatarRef.current?.restoreSpeaking();
+  }, []);
+
   const setListening = useCallback((v: boolean) => {
     avatarRef.current?.setListening(v);
   }, []);
@@ -135,5 +175,18 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
     avatarRef.current?.resumeAudio();
   }, []);
 
-  return { stageRef, mode, isLoading, loadError, speak, startStream, stopSpeaking, setListening, setThinking, resumeAudio };
+  return {
+    stageRef,
+    mode,
+    isLoading,
+    loadError,
+    speak,
+    startStream,
+    stopSpeaking,
+    duckSpeaking,
+    restoreSpeaking,
+    setListening,
+    setThinking,
+    resumeAudio,
+  };
 }

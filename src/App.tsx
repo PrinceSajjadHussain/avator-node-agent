@@ -4,6 +4,7 @@ import PresenceCanvas from "./components/PresenceCanvas";
 import { BottomDock } from "./components/BottomDock";
 import { RadialRing } from "./components/RadialRing";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { KnowledgePanel } from "./components/KnowledgePanel";
 import { SessionTrace } from "./components/SessionTrace";
 import { Toast } from "./components/Toast";
 import { StatusBanner } from "./components/StatusBanner";
@@ -15,6 +16,7 @@ import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useAudioExport } from "./hooks/useAudioExport";
 import { useCommandPalette } from "./hooks/useCommandPalette";
 import { detectMood } from "./lib/mood";
+import { downloadHistoryAsPdf, downloadTextFile, historyToMarkdown } from "./lib/exportTranscript";
 import type {
   AvatarAppearance,
   AvatarGender,
@@ -54,6 +56,10 @@ const FILE_REF_RE =
 const MODEL_ERROR_RE = /(?:^|[\s("])ERROR[:,\s]/i;
 const CANNOT_READ_RE = /cannot read .*\.(?:png|jpe?g|gif|webp|pdf|txt|mp[34]|json|zip)|does not support (?:image|file|multimodal)/i;
 const FILES_NOTE = "I can't open files — describe what you're trying to do and I'll help.";
+// ---- multi-turn barge-in memory ----
+const RESUME_INTENT_RE =
+  /\b(what were you saying|you were saying|where were we|go on\b|continue (?:that|your|what you were saying)|finish (?:that|your) thought|as you were saying|what('?s| was) that (again|about)|keep going)\b/i;
+const INTERRUPTED_MEMORY_TTL_MS = 10 * 60 * 1000;
 const GREETINGS = [
   "Hi there, happy to see you — how can I help you today?",
   "Hey, good to have you here. What's on your mind?",
@@ -211,6 +217,7 @@ export default function App() {
   const [radialOpen, setRadialOpen] = useState(false);
   const [expandedSegment, setExpandedSegment] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isKnowledgeOpen, setIsKnowledgeOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     return (localStorage.getItem(THEME_KEY) as "dark" | "light") || "dark";
@@ -249,6 +256,12 @@ export default function App() {
   const autoListenTimerRef = useRef<number>();
   const scheduleAutoListenRef = useRef<((delayMs?: number) => void) | null>(null);
   const lastSpokenTextRef = useRef("");
+  // ---- multi-turn barge-in memory ----
+  // What the avatar was saying when the user last interrupted it, so a
+  // later "what were you saying?" can resume/recap it instead of the
+  // model having no idea an interruption happened. Cleared once consumed
+  // by a resume-intent turn, or after INTERRUPTED_MEMORY_TTL_MS.
+  const interruptedReplyRef = useRef<{ text: string; ts: number } | null>(null);
 
   // ---- notifications ----
   const addNotification = useCallback((message: string, type: Notification["type"] = "info") => {
@@ -431,12 +444,28 @@ export default function App() {
       }
       setStreamingText("");
 
+      // ---- multi-turn barge-in memory ----
+      // If the user is asking to resume/recap something the avatar was
+      // interrupted mid-sentence on, fold that context into the message
+      // sent to the model so it can actually continue or summarize it,
+      // instead of having no idea an interruption happened.
+      let effectiveMessage = message;
+      const pendingInterruption = interruptedReplyRef.current;
+      if (
+        pendingInterruption &&
+        Date.now() - pendingInterruption.ts < INTERRUPTED_MEMORY_TTL_MS &&
+        RESUME_INTENT_RE.test(message)
+      ) {
+        effectiveMessage = `(Context: you were interrupted before finishing this response — "${pendingInterruption.text}". Briefly resume or recap it, then address what I say next.) ${message}`;
+        interruptedReplyRef.current = null;
+      }
+
       const stream = avatarRef.current?.startStream({ lang: sttLang }) ?? null;
       speechStreamRef.current = stream;
 
       let startedSpeaking = false;
       let detectedError = false;
-      const result = await chat.sendMessage(message, {
+      const result = await chat.sendMessage(effectiveMessage, {
         persona: settingsRef.current.persona,
         customPrompt: settingsRef.current.customPrompt || undefined,
         image: image ?? undefined,
@@ -558,7 +587,17 @@ export default function App() {
   });
 
   // ---- barge-in ----
+  // Duck factor applied while a candidate interruption is still within its
+  // confirmation hold window — quiets the avatar immediately so the user
+  // isn't talking over it, without fully committing until we're sure it's
+  // really speech and not a cough, echo, or background noise.
+  const BARGE_IN_DUCK_FACTOR = 0.25;
+
   const triggerBargeIn = useCallback(() => {
+    const interrupted = lastSpokenTextRef.current.trim();
+    if (interrupted) {
+      interruptedReplyRef.current = { text: interrupted, ts: Date.now() };
+    }
     avatarRef.current?.stopSpeaking();
     setWidgetState({ kind: "idle" });
     speech.start();
@@ -567,11 +606,13 @@ export default function App() {
   const handleLevel = useCallback(
     (level: number) => {
       if (micMutedRef.current) {
+        if (firstVoiceAtRef.current !== null) avatarRef.current?.restoreSpeaking();
         firstVoiceAtRef.current = null;
         bargedInRef.current = false;
         return;
       }
       if (!bargeInRef.current) {
+        if (firstVoiceAtRef.current !== null) avatarRef.current?.restoreSpeaking();
         firstVoiceAtRef.current = null;
         return;
       }
@@ -586,12 +627,16 @@ export default function App() {
       if (level >= threshold && vadStateRef.current === "speech") {
         if (firstVoiceAtRef.current === null) {
           firstVoiceAtRef.current = performance.now();
+          avatarRef.current?.duckSpeaking(BARGE_IN_DUCK_FACTOR);
         } else if (!bargedInRef.current && performance.now() - firstVoiceAtRef.current > BARGE_IN_HOLD_MS) {
           bargedInRef.current = true;
           triggerBargeIn();
         }
-      } else {
+      } else if (firstVoiceAtRef.current !== null) {
+        // False alarm — the candidate voice dropped out before the hold
+        // window confirmed it was real speech. Bring the avatar back up.
         firstVoiceAtRef.current = null;
+        avatarRef.current?.restoreSpeaking();
       }
     },
     [triggerBargeIn]
@@ -721,6 +766,7 @@ export default function App() {
           setSuggestions([]);
           setTimeline([]);
           setStreamingText("");
+          interruptedReplyRef.current = null;
           break;
         case "export-txt": {
           const lines = chat.history.map(
@@ -748,6 +794,26 @@ export default function App() {
           a.click();
           URL.revokeObjectURL(url);
           addNotification("Chat exported as JSON", "success");
+          break;
+        }
+        case "export-md": {
+          if (!chat.history.length) {
+            addNotification("Nothing to export yet", "info");
+            break;
+          }
+          downloadTextFile(historyToMarkdown(chat.history), "aera-chat.md", "text/markdown");
+          addNotification("Chat exported as Markdown", "success");
+          break;
+        }
+        case "export-pdf": {
+          if (!chat.history.length) {
+            addNotification("Nothing to export yet", "info");
+            break;
+          }
+          downloadHistoryAsPdf(chat.history, "aera-chat.pdf").catch(() => {
+            addNotification("PDF export failed", "error");
+          });
+          addNotification("Chat exported as PDF", "success");
           break;
         }
         case "toggle-settings":
@@ -785,6 +851,7 @@ export default function App() {
           setSuggestions([]);
           setTimeline([]);
           setStreamingText("");
+          interruptedReplyRef.current = null;
           addNotification("Session reset", "info");
           break;
         case "toggle-theme":
@@ -967,8 +1034,8 @@ export default function App() {
         }`}
         style={{
           background: "var(--aera-glass-bg)",
-          backdropFilter: "blur(24px) saturate(1.4)",
-          WebkitBackdropFilter: "blur(24px) saturate(1.4)",
+          backdropFilter: "blur(24px) saturate(var(--aera-glass-saturate))",
+          WebkitBackdropFilter: "blur(24px) saturate(var(--aera-glass-saturate))",
           border: "1px solid var(--aera-glass-border)",
           boxShadow: "0 8px 32px rgba(0,0,0,0.4), inset 0 1px 0 var(--aera-glass-border)",
         }}
@@ -983,6 +1050,18 @@ export default function App() {
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5">
             <circle cx="12" cy="12" r="3" />
             <path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72 1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+          </svg>
+        </button>
+        {/* Knowledge base glyph */}
+        <button
+          type="button"
+          onClick={() => setIsKnowledgeOpen(true)}
+          aria-label="Open knowledge base"
+          className="grid h-8 w-8 place-items-center rounded-xl text-ink-faint transition-all duration-150 hover:bg-ink/[0.06] hover:text-ink"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />
           </svg>
         </button>
         {/* Mute toggle */}
@@ -1109,6 +1188,13 @@ export default function App() {
         onCustomAvatarUrlChange={(customAvatarUrl) => setSettings((s) => ({ ...s, customAvatarUrl }))}
         customGender={settings.customGender}
         onCustomGenderChange={(customGender) => setSettings((s) => ({ ...s, customGender }))}
+      />
+
+      {/* Knowledge base panel — upload/paste docs to ground answers (RAG) */}
+      <KnowledgePanel
+        isOpen={isKnowledgeOpen}
+        onClose={() => setIsKnowledgeOpen(false)}
+        deviceId={chat.deviceId}
       />
 
       {/* Toast */}

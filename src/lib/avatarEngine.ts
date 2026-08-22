@@ -1,6 +1,6 @@
 import type { AvatarGender, AvatarHandle, Emotion, SpeechStreamHandle, SttLang } from "../types";
 import { DEFAULT_APPEARANCE, isValidGlbUrl, voiceGender } from "../types";
-import { detectMood } from "./mood";
+import { detectMoodWithIntensity } from "./mood";
 import { createProceduralAvatar } from "./proceduralAvatar";
 import { createRealAvatar, type SpeechPreferences } from "./talkingHeadAvatar";
 import { fetchTtsAudio, probeTts } from "./remoteTts";
@@ -16,8 +16,28 @@ function resolveSpeechLang(text: string, requestedLang: SttLang | undefined): St
   return requestedLang || "en-US";
 }
 
-function pickVoice(lang: SttLang, voiceURI: string | null, gender?: AvatarGender | null): SpeechSynthesisVoice | null {
-  const voices = window.speechSynthesis.getVoices();
+/**
+ * Estimates how open the mouth should be for a given word, for the
+ * procedural avatar's browser-speech (Web Speech API) path. That engine
+ * only fires per-word `onboundary` events with no shape/viseme data, so
+ * this is a cheap proxy: wide-open vowels (a/o) open the mouth more than
+ * narrow ones (i/u), consonant-only words barely open it at all, and
+ * word length adds a little variance so a lip-synced sentence doesn't
+ * look perfectly uniform. Deliberately much simpler than the real
+ * avatar's full viseme table in talkingHeadAvatar.ts — this just needs
+ * to drive one scalar (setMouthOpen), not select a mouth shape.
+ */
+function wordOpenness(word: string): number {
+  const letters = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (!letters) return 0.3 + Math.random() * 0.2;
+  const wideVowels = (letters.match(/[ao]/g) ?? []).length;
+  const narrowVowels = (letters.match(/[eiu]/g) ?? []).length;
+  const base = wideVowels > 0 ? 0.75 : narrowVowels > 0 ? 0.55 : 0.35;
+  const jitter = (Math.random() - 0.5) * 0.15;
+  return clamp01(base + jitter);
+}
+
+function pickVoice(lang: SttLang, voiceURI: string | null, gender?: AvatarGender | null): SpeechSynthesisVoice | null {  const voices = window.speechSynthesis.getVoices();
   if (!voices.length) return null;
   const explicit = voiceURI ? voices.find((v) => v.voiceURI === voiceURI) : null;
   if (explicit) return explicit;
@@ -48,9 +68,10 @@ function playNeuralAudio(
   volume: number,
   onLevel: (level: number) => void,
   onEnded: () => void
-): { stop: () => void } {
+): { stop: () => void; setVolume: (v: number) => void } {
   const audio = new Audio(url);
-  audio.volume = clamp01(volume);
+  const baseVolume = clamp01(volume);
+  audio.volume = baseVolume;
   let ctx: AudioContext | null = null;
   let source: MediaElementAudioSourceNode | null = null;
   let analyser: AnalyserNode | null = null;
@@ -75,6 +96,13 @@ function playNeuralAudio(
     }
     URL.revokeObjectURL(url);
     if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
+  };
+
+  // Lets the caller duck the volume (e.g. while confirming a barge-in)
+  // and restore it, without touching the base `volume` the caller passed
+  // in — `factor` is a multiplier on top of it, 1 = no change.
+  const setVolume = (factor: number) => {
+    audio.volume = clamp01(baseVolume * clamp01(factor));
   };
 
   const Ctx =
@@ -123,7 +151,7 @@ function playNeuralAudio(
     stop();
     onEnded();
   });
-  return { stop };
+  return { stop, setVolume };
 }
 
 /** Wraps the procedural (wireframe blob) avatar behind the same AvatarHandle interface. */
@@ -139,6 +167,11 @@ function wrapProceduralAvatar(
   );
 
   let activeStream: { abort: () => void } | null = null;
+  // Tracks whatever is currently making sound, across both the neural
+  // (Audio element) and browser-speech (SpeechSynthesisUtterance) paths,
+  // so duckSpeaking/restoreSpeaking can reach whichever is live.
+  let currentPlayback: { setVolume: (v: number) => void } | null = null;
+  let duckFactor = 1;
 
   function remoteSpeakText(text: string, lang: SttLang, rate: number): Promise<void> {
     const prefs = getPrefs();
@@ -147,7 +180,12 @@ function wrapProceduralAvatar(
       .then(({ url }) => {
         const volume = prefs.volume ?? 1;
         return new Promise<void>((resolve) => {
-          playNeuralAudio(url, volume, (level) => avatar.setMouthOpen(level), () => resolve());
+          const playback = playNeuralAudio(url, volume, (level) => avatar.setMouthOpen(level), () => {
+            if (currentPlayback === playback) currentPlayback = null;
+            resolve();
+          });
+          currentPlayback = playback;
+          if (duckFactor !== 1) playback.setVolume(duckFactor);
         });
       })
       .catch((err) => {
@@ -158,6 +196,7 @@ function wrapProceduralAvatar(
   function startStream(opts: { lang?: SttLang } = {}): SpeechStreamHandle {
     abortActiveStream();
     window.speechSynthesis.cancel();
+    duckFactor = 1;
     const prefs = getPrefs();
     let settled = false;
     let resolveDone!: () => void;
@@ -185,7 +224,8 @@ function wrapProceduralAvatar(
         const chunk = bufferedText;
         bufferedText = "";
         const lang = resolveSpeechLang(chunk, opts.lang);
-        avatar.setEmotion(detectMood(chunk));
+        const { emotion: chunkMood, intensity: chunkIntensity } = detectMoodWithIntensity(chunk);
+        avatar.setEmotion(chunkMood, chunkIntensity);
         void remoteSpeakText(chunk, lang, prefs.rate ?? 1.02).then(() => {
           playing = false;
           if (bufferedText) {
@@ -240,12 +280,13 @@ function wrapProceduralAvatar(
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = prefs.rate ?? 1.02;
       utter.pitch = 1.0;
-      utter.volume = clamp01(prefs.volume ?? 1);
+      utter.volume = clamp01((prefs.volume ?? 1) * duckFactor);
       utter.lang = lang;
       const preferred = pickVoice(lang, prefs.voiceURI, prefs.gender ?? prefs.avatar?.gender ?? null);
       if (preferred) utter.voice = preferred;
 
-      avatar.setEmotion(detectMood(text));
+      const { emotion: utterMood, intensity: utterIntensity } = detectMoodWithIntensity(text);
+      avatar.setEmotion(utterMood, utterIntensity);
       pending += 1;
       utterBusy = true;
       const finishOne = () => {
@@ -259,7 +300,8 @@ function wrapProceduralAvatar(
       };
       utter.onboundary = (event) => {
         if (event.name === "word" || event.name === undefined) {
-          avatar.setMouthOpen(0.55 + Math.random() * 0.45);
+          const spokenWord = utter.text.slice(event.charIndex, event.charIndex + (event.charLength || 8));
+          avatar.setMouthOpen(wordOpenness(spokenWord));
           setTimeout(() => avatar.setMouthOpen(0.1), 90);
         }
       };
@@ -296,11 +338,18 @@ function wrapProceduralAvatar(
     activeStream = null;
   }
 
-  function speak(text: string, opts: { rate?: number; lang?: SttLang; mood?: Emotion | null } = {}): Promise<void> {
+  function speak(
+    text: string,
+    opts: { rate?: number; lang?: SttLang; mood?: Emotion | null; intensity?: number } = {}
+  ): Promise<void> {
     return new Promise((resolve) => {
       abortActiveStream();
-      avatar.setEmotion(opts.mood ?? detectMood(text));
+      const detected = detectMoodWithIntensity(text);
+      const emotion = opts.mood ?? detected.emotion;
+      const intensity = opts.intensity ?? (opts.mood ? 1 : detected.intensity);
+      avatar.setEmotion(emotion, intensity);
       window.speechSynthesis.cancel();
+      duckFactor = 1;
       const prefs = getPrefs();
       const effectiveLang = resolveSpeechLang(text, opts.lang);
 
@@ -316,14 +365,15 @@ function wrapProceduralAvatar(
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = opts.rate ?? prefs.rate ?? 1.02;
       utter.pitch = 1.0;
-      utter.volume = clamp01(prefs.volume ?? 1);
+      utter.volume = clamp01((prefs.volume ?? 1) * duckFactor);
       utter.lang = effectiveLang;
       const preferred = pickVoice(effectiveLang, prefs.voiceURI, prefs.gender ?? prefs.avatar?.gender ?? null);
       if (preferred) utter.voice = preferred;
 
       utter.onboundary = (event) => {
         if (event.name === "word" || event.name === undefined) {
-          avatar.setMouthOpen(0.55 + Math.random() * 0.45);
+          const spokenWord = utter.text.slice(event.charIndex, event.charIndex + (event.charLength || 8));
+          avatar.setMouthOpen(wordOpenness(spokenWord));
           setTimeout(() => avatar.setMouthOpen(0.1), 90);
         }
       };
@@ -344,6 +394,22 @@ function wrapProceduralAvatar(
     window.speechSynthesis.cancel();
     avatar.setMouthOpen(0);
     avatar.setEmotion("neutral");
+    duckFactor = 1;
+    currentPlayback = null;
+  }
+
+  function duckSpeaking(factor: number) {
+    duckFactor = clamp01(factor);
+    currentPlayback?.setVolume(duckFactor);
+    // Note: an in-flight SpeechSynthesisUtterance can't have its volume
+    // changed after .speak() in most browsers — duckFactor still applies
+    // to the *next* sentence chunk pump() queues, so a duck outlasting a
+    // single short utterance still has an audible effect.
+  }
+
+  function restoreSpeaking() {
+    duckFactor = 1;
+    currentPlayback?.setVolume(1);
   }
 
   return {
@@ -356,9 +422,12 @@ function wrapProceduralAvatar(
     setMouthOpen: avatar.setMouthOpen,
     setEmotion: avatar.setEmotion,
     setAppearance: avatar.setAppearance,
+    setGazeTarget: avatar.setGazeTarget,
     startStream,
     speak,
     stopSpeaking,
+    duckSpeaking,
+    restoreSpeaking,
     resumeAudio: () => {},
     dispose: avatar.dispose,
   };

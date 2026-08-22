@@ -15,6 +15,8 @@ export interface AvatarStageHandle {
   speak: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null }) => Promise<void>;
   startStream: (opts?: { lang?: SttLang }) => SpeechStreamHandle;
   stopSpeaking: () => void;
+  duckSpeaking: (factor: number) => void;
+  restoreSpeaking: () => void;
   resumeAudio: () => void;
   mode: AvatarMode | null;
 }
@@ -43,13 +45,25 @@ export const AvatarStage = forwardRef<AvatarStageHandle, AvatarStageProps>(funct
   { state, voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, voiceEngine, avatar, fullscreen, onModeResolved },
   ref
 ) {
-  const { stageRef, mode, isLoading, loadError, speak, startStream, stopSpeaking, setListening, setThinking, resumeAudio } =
-    useAvatar({ voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, voiceEngine, avatar });
+  const {
+    stageRef,
+    mode,
+    isLoading,
+    loadError,
+    speak,
+    startStream,
+    stopSpeaking,
+    duckSpeaking,
+    restoreSpeaking,
+    setListening,
+    setThinking,
+    resumeAudio,
+  } = useAvatar({ voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, voiceEngine, avatar });
 
   useImperativeHandle(
     ref,
-    () => ({ speak, startStream, stopSpeaking, resumeAudio, mode }),
-    [speak, startStream, stopSpeaking, resumeAudio, mode]
+    () => ({ speak, startStream, stopSpeaking, duckSpeaking, restoreSpeaking, resumeAudio, mode }),
+    [speak, startStream, stopSpeaking, duckSpeaking, restoreSpeaking, resumeAudio, mode]
   );
 
   useEffect(() => {

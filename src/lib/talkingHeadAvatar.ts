@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { AvatarAppearance, AvatarGender, AvatarHandle, AvatarPreset, Emotion, SpeechStreamHandle, SttLang } from "../types";
 import { DEFAULT_APPEARANCE, isValidGlbUrl, voiceGender } from "../types";
-import { detectMood } from "./mood";
+import { detectMood, detectMoodWithIntensity } from "./mood";
 import { probeTts, resolveTtsVoice } from "./remoteTts";
 import type { VoiceEngine } from "../types";
 
@@ -110,14 +110,23 @@ const VISEME_CYCLE = [
 const URDU_ARABIC_SCRIPT_RE = /[\u0600-\u06FF]/;
 const DEVANAGARI_SCRIPT_RE = /[\u0900-\u097F]/;
 const GESTURES = ["handup", "index", "ok", "thumbup", "side", "shrug"];
+/** Subtler gestures used for the frequent idle micro-accent (never the
+ *  bigger hand gestures above — those stay on their own, sparser timer so
+ *  the avatar doesn't look fidgety). */
+const MICRO_GESTURES = ["side"];
 
-/** Maps our app-level emotions onto TalkingHead's mood names. */
+/** Maps our app-level emotions onto TalkingHead's mood names (its built-in
+ *  vocabulary is smaller than ours, so excited/confused fold onto the
+ *  closest native mood — animate: gestures below make them still feel
+ *  distinct even though the base mood is shared). */
 const MOOD_BY_EMOTION: Record<Emotion, string> = {
   neutral: "neutral",
   happy: "happy",
+  excited: "happy",
   sad: "sad",
   angry: "angry",
   surprised: "fear",
+  confused: "neutral",
   thinking: "neutral",
 };
 
@@ -147,7 +156,9 @@ function pickVoice(lang: SttLang, gender?: AvatarGender | null): SpeechSynthesis
   return voices.find((v) => v.default) || voices[0];
 }
 
-function pickGesture(text: string): string {
+function pickGesture(text: string, emotion?: Emotion | null): string {
+  if (emotion === "confused") return "shrug";
+  if (emotion === "excited" || emotion === "happy") return "thumbup";
   if (/\?/.test(text)) return "shrug";
   if (/[!]/.test(text) || /great|awesome|yes|zaroor|zabardast/i.test(text)) return "thumbup";
   if (/\b(one|first|point|ye|yeh|this)\b/i.test(text)) return "index";
@@ -302,6 +313,8 @@ export async function createRealAvatar(
     /* optional — some rigs ignore it */
   }
 
+  let microGestureTimer: number | undefined;
+
   function startIdleGestures() {
     if (idleGestureTimer !== undefined || !canGesture || disposed) return;
     const schedule = () => {
@@ -318,11 +331,37 @@ export async function createRealAvatar(
       }, 6000 + Math.random() * 6000);
     };
     schedule();
+
+    // Idle micro-expressions: a much subtler, more frequent accent between
+    // the bigger gestures above — reads like a brief brow-raise / interest
+    // flicker rather than a deliberate hand gesture. TalkingHead already
+    // handles blinking and breathing internally once setBlinking(true) is
+    // on, so this only needs to add the "not frozen" variety on top.
+    const scheduleMicro = () => {
+      microGestureTimer = window.setTimeout(() => {
+        microGestureTimer = undefined;
+        if (speakingNow || disposed) return;
+        try {
+          const gesture = MICRO_GESTURES[Math.floor(Math.random() * MICRO_GESTURES.length)];
+          // short duration + quick fade-in/out — distinct from the fuller,
+          // longer idle gestures scheduled above
+          head.playGesture?.(gesture, 0.6 + Math.random() * 0.3, Math.random() < 0.5, 200);
+        } catch {
+          /* ignore */
+        }
+        scheduleMicro();
+      }, 2500 + Math.random() * 3500);
+    };
+    scheduleMicro();
   }
   function stopIdleGestures() {
     if (idleGestureTimer !== undefined) {
       window.clearTimeout(idleGestureTimer);
       idleGestureTimer = undefined;
+    }
+    if (microGestureTimer !== undefined) {
+      window.clearTimeout(microGestureTimer);
+      microGestureTimer = undefined;
     }
   }
 
@@ -540,13 +579,69 @@ export async function createRealAvatar(
 
   const canGesture = typeof head.playGesture === "function";
   const canMood = typeof head.setMood === "function";
+  const canDriveGaze = typeof head.setFixedValue === "function";
 
   let activeStream: { abort: () => void } | null = null;
+  let gazeActive = false;
 
-  function setEmotion(e: Emotion) {
+  // ARKit eye-look blend shapes, present on the GLBs this app loads (see
+  // FALLBACK_AVATARS / the ARKit+Oculus visemes morph target list above).
+  // Best-effort: if a given model lacks one of these, setFixedValue on an
+  // unknown name is a harmless no-op in TalkingHead, so this degrades
+  // gracefully instead of throwing.
+  const GAZE_SHAPES = [
+    "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft", "eyeLookDownLeft",
+    "eyeLookInRight", "eyeLookOutRight", "eyeLookUpRight", "eyeLookDownRight",
+  ] as const;
+
+  function clearGazeShapes() {
+    for (const shape of GAZE_SHAPES) head.setFixedValue?.(shape, null);
+  }
+
+  /** nx/ny normalized -1..1. Drives eye-look blend shapes toward the
+   *  target point; pass null to release and let TalkingHead's own idle
+   *  eye-contact behavior (avatarIdleEyeContact) take back over. */
+  function setGazeTarget(nx: number | null, ny = 0) {
+    if (!canDriveGaze) return;
+    try {
+      if (nx === null) {
+        if (gazeActive) {
+          gazeActive = false;
+          clearGazeShapes();
+        }
+        return;
+      }
+      gazeActive = true;
+      const x = Math.max(-1, Math.min(1, nx));
+      const y = Math.max(-1, Math.min(1, ny));
+      // Right/left eyes look the *same* direction in world space, which
+      // means opposite in/out blend shapes per eye.
+      head.setFixedValue?.("eyeLookOutLeft", x > 0 ? x : null);
+      head.setFixedValue?.("eyeLookInLeft", x < 0 ? -x : null);
+      head.setFixedValue?.("eyeLookInRight", x > 0 ? x : null);
+      head.setFixedValue?.("eyeLookOutRight", x < 0 ? -x : null);
+      head.setFixedValue?.("eyeLookUpLeft", y > 0 ? y : null);
+      head.setFixedValue?.("eyeLookDownLeft", y < 0 ? -y : null);
+      head.setFixedValue?.("eyeLookUpRight", y > 0 ? y : null);
+      head.setFixedValue?.("eyeLookDownRight", y < 0 ? -y : null);
+    } catch (err) {
+      console.warn("[aera] gaze tracking failed:", err);
+    }
+  }
+
+  let lastEmotionIntensity = 1;
+  function setEmotion(e: Emotion, intensity = 1) {
+    lastEmotionIntensity = Math.max(0, Math.min(1, intensity));
     if (!canMood) return;
     try {
-      head.setMood?.(MOOD_BY_EMOTION[e] ?? "neutral");
+      // TalkingHead's setMood has no intensity parameter of its own — the
+      // magnitude side of the blend is expressed through gesture speed/
+      // duration/transition time in animateForSpeech() below, which reads
+      // lastEmotionIntensity. Below a low threshold we stay on "neutral"
+      // rather than snapping to the full named mood, so a barely-detected
+      // emotion doesn't still fully repaint the face.
+      const mood = lastEmotionIntensity < 0.3 ? "neutral" : MOOD_BY_EMOTION[e] ?? "neutral";
+      head.setMood?.(mood);
     } catch (err) {
       console.warn("[aera] setMood failed:", err);
     }
@@ -583,17 +678,37 @@ export async function createRealAvatar(
   setAppearance(getPrefs().appearance ?? DEFAULT_APPEARANCE);
   startIdleGestures();
 
-  function animateForSpeech(text: string, approxDurationSec: number, mood: Emotion | null | undefined) {
+  function animateForSpeech(
+    text: string,
+    approxDurationSec: number,
+    mood: Emotion | null | undefined,
+    intensity?: number
+  ) {
+    const emotion = mood ?? detectMood(text);
+    const detectedIntensity = intensity ?? (mood ? 1 : detectMoodWithIntensity(text).intensity);
     try {
-      setEmotion(mood ?? detectMood(text));
+      setEmotion(emotion, detectedIntensity);
     } catch (err) {
       console.warn("[aera] setMood failed:", err);
     }
     try {
       if (canGesture) {
-        const gesture = pickGesture(text);
-        const dur = Math.min(4.5, Math.max(1.6, approxDurationSec * 0.6));
-        head.playGesture?.(gesture, dur, Math.random() < 0.5, 300);
+        // Gesture speed and transition snappiness scale continuously with
+        // intensity instead of a hardcoded "excited only" special case —
+        // any strongly-felt emotion now plays quicker, punchier gestures,
+        // and a mild one plays a slower, gentler version of the same
+        // gesture rather than the full-strength pose.
+        const speedMult = 1.35 - detectedIntensity * 0.6; // ~0.75 at full intensity, ~1.1 at low
+        const dur = Math.min(4.5, Math.max(1.6, approxDurationSec * 0.6 * speedMult));
+        const transitionMs = Math.round(450 - detectedIntensity * 200); // snappier at high intensity
+        if (detectedIntensity < 0.35 && canGesture) {
+          // Low intensity: prefer a subtler micro-gesture over the full one.
+          const gesture = MICRO_GESTURES[Math.floor(Math.random() * MICRO_GESTURES.length)];
+          head.playGesture?.(gesture, dur, Math.random() < 0.5, transitionMs);
+        } else {
+          const gesture = pickGesture(text, emotion);
+          head.playGesture?.(gesture, dur, Math.random() < 0.5, transitionMs);
+        }
       }
     } catch (err) {
       console.warn("[aera] playGesture failed:", err);
@@ -682,9 +797,9 @@ export async function createRealAvatar(
         speechStarted = true;
         window.clearTimeout(noSpeechWatchdog);
         const lang = resolveSpeechLang(chunk, opts.lang);
-        const mood = detectMood(chunk);
+        const { emotion: mood, intensity: moodIntensity } = detectMoodWithIntensity(chunk);
         try {
-          setEmotion(mood);
+          setEmotion(mood, moodIntensity);
           audioInFlight = true;
           head.speakText?.(chunk, remoteSpeechOptions(chunk, lang, mood));
           const watchFlight = window.setInterval(() => {
@@ -774,7 +889,8 @@ export async function createRealAvatar(
         pickVoice(lang, prefs.gender ?? prefs.avatar?.gender ?? null);
       if (preferred) utter.voice = preferred;
 
-      setEmotion(detectMood(text));
+      const { emotion: pumpMood, intensity: pumpIntensity } = detectMoodWithIntensity(text);
+      setEmotion(pumpMood, pumpIntensity);
       pending += 1;
       utterBusy = true;
       const finishOne = () => {
@@ -831,7 +947,10 @@ export async function createRealAvatar(
     activeStream = null;
   }
 
-  function speak(text: string, opts: { rate?: number; lang?: SttLang; mood?: Emotion | null } = {}): Promise<void> {
+  function speak(
+    text: string,
+    opts: { rate?: number; lang?: SttLang; mood?: Emotion | null; intensity?: number } = {}
+  ): Promise<void> {
     return new Promise((resolve) => {
       abortActiveStream();
       speakingNow = true;
@@ -844,11 +963,13 @@ export async function createRealAvatar(
 
       const prefs = getPrefs();
       const effectiveLang = resolveSpeechLang(text, opts.lang);
-      const mood = opts.mood ?? detectMood(text);
+      const detectedMood = detectMoodWithIntensity(text);
+      const mood = opts.mood ?? detectedMood.emotion;
+      const moodIntensity = opts.intensity ?? (opts.mood ? 1 : detectedMood.intensity);
 
       // ---- remote neural voice: TalkingHead plays the audio and lip-syncs ----
       if (useRemoteTts()) {
-        setEmotion(mood);
+        setEmotion(mood, moodIntensity);
         // speakText fetches audio asynchronously; until the audio actually
         // starts playing the head looks "quiet", so without this guard
         // waitForSilence would resolve during the fetch and the auto-listen
@@ -894,7 +1015,7 @@ export async function createRealAvatar(
       if (preferred) utter.voice = preferred;
 
       const words = text.split(/\s+/).filter(Boolean).length;
-      animateForSpeech(text, Math.max(1.2, words / 2.6), opts.mood);
+      animateForSpeech(text, Math.max(1.2, words / 2.6), opts.mood, opts.intensity);
 
       const finish = () => {
         window.clearInterval(mouthTimer);
@@ -967,6 +1088,18 @@ export async function createRealAvatar(
     }
   }
 
+  function duckSpeaking(_factor: number) {
+    // TalkingHead plays TTS audio through an internal Web Audio graph with
+    // no exposed gain node, so there's no safe way to lower its volume
+    // in-flight — this path intentionally no-ops rather than reaching into
+    // undocumented internals. (The procedural avatar's engine does support
+    // real ducking, since we own its audio pipeline directly.)
+  }
+
+  function restoreSpeaking() {
+    /* see duckSpeaking above */
+  }
+
   return {
     mode: "real",
     setMouthOpen,
@@ -974,9 +1107,12 @@ export async function createRealAvatar(
     setThinking,
     setEmotion,
     setAppearance,
+    setGazeTarget,
     startStream,
     speak,
     stopSpeaking,
+    duckSpeaking,
+    restoreSpeaking,
     resumeAudio,
     dispose,
   };

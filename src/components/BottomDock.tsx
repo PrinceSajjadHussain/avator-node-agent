@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef, useCallback } from "react";
+﻿import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 
 interface BottomDockProps {
   isOpen: boolean;
@@ -22,6 +22,30 @@ function formatTime(ts: number) {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function escapeRegExp(s: string) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Splits `text` into plain/matched segments for the given (case-insensitive)
+ *  search query, so matches can be visually highlighted inline. Segments at
+ *  odd indices are always the matched substrings (capture-group split). */
+function highlightMatches(text: string, query: string): React.ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const re = new RegExp(`(${escapeRegExp(q)})`, "gi");
+  const parts = text.split(re);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <mark key={i} className="rounded-sm bg-ink/25 text-ink px-0.5">
+        {part}
+      </mark>
+    ) : (
+      <span key={i}>{part}</span>
+    )
+  );
+}
+
 const BAR_HEIGHT = 64;
 const MIN_PROGRESS = 0.05;
 const MAX_PROGRESS = 1.0;
@@ -40,8 +64,11 @@ export function BottomDock({
   onHeightChange,
 }: BottomDockProps) {
   const [draft, setDraft] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const dragRef = useRef({
     dragging: false,
@@ -61,10 +88,25 @@ export function BottomDock({
   }, [isOpen, heightProgress]);
 
   useEffect(() => {
-    if (listRef.current) {
+    if (listRef.current && !searchOpen) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [history, streamingText, isOpen]);
+  }, [history, streamingText, isOpen, searchOpen]);
+
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen]);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+  }, []);
+
+  const filteredHistory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return history;
+    return history.filter((t) => t.text.toLowerCase().includes(q));
+  }, [history, searchQuery]);
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
@@ -137,8 +179,8 @@ export function BottomDock({
       style={{
         height: currentHeight,
         background: "var(--aera-glass-bg)",
-        backdropFilter: "blur(48px) saturate(1.5)",
-        WebkitBackdropFilter: "blur(48px) saturate(1.5)",
+        backdropFilter: "blur(48px) saturate(var(--aera-glass-saturate))",
+        WebkitBackdropFilter: "blur(48px) saturate(var(--aera-glass-saturate))",
         borderColor: isStreaming ? "var(--aera-border-strong)" : "var(--aera-border)",
         boxShadow: isStreaming
           ? "0 -8px 40px rgba(128,128,128,0.04), inset 0 1px 0 var(--aera-glass-border)"
@@ -155,11 +197,54 @@ export function BottomDock({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        className="flex shrink-0 cursor-grab items-center justify-center py-2 active:cursor-grabbing"
+        className="relative flex shrink-0 cursor-grab items-center justify-center py-2 active:cursor-grabbing"
         style={{ touchAction: "none" }}
       >
         <span className="h-1 w-10 rounded-full" style={{ background: "var(--aera-border-strong)" }} />
+        {showMessages && history.length > 0 && (
+          <button
+            type="button"
+            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+            aria-label={searchOpen ? "Close search" : "Search chat history"}
+            className="absolute right-4 grid h-7 w-7 place-items-center rounded-full text-ink-faint transition-colors hover:text-ink"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2">
+              {searchOpen ? (
+                <path d="M18 6 6 18M6 6l12 12" strokeLinecap="round" />
+              ) : (
+                <>
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m21 21-4.3-4.3" strokeLinecap="round" />
+                </>
+              )}
+            </svg>
+          </button>
+        )}
       </div>
+
+      {searchOpen && showMessages && (
+        <div className="flex shrink-0 items-center gap-2 px-5 pb-2">
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closeSearch();
+            }}
+            placeholder="Search this conversation…"
+            autoComplete="off"
+            className="min-w-0 flex-1 rounded-full px-3.5 py-2 text-sm text-ink placeholder:text-ink-faint focus:outline-none"
+            style={{
+              background: "var(--aera-border)",
+              border: "1px solid var(--aera-glass-border)",
+            }}
+          />
+          <span className="shrink-0 font-mono text-[0.62rem] uppercase tracking-wider text-ink-faint">
+            {searchQuery.trim() ? `${filteredHistory.length} match${filteredHistory.length === 1 ? "" : "es"}` : ""}
+          </span>
+        </div>
+      )}
 
       {showMessages && (
         <div
@@ -167,13 +252,17 @@ export function BottomDock({
           className="flex-1 overflow-y-auto px-5 pb-2"
           style={{ scrollbarWidth: "thin" }}
         >
-          {history.length === 0 && !streamingText && !isThinking ? (
+          {searchOpen && searchQuery.trim() && filteredHistory.length === 0 ? (
+            <p className="py-8 text-center font-mono text-[0.62rem] uppercase tracking-[0.24em] text-ink-faint">
+              No matches
+            </p>
+          ) : history.length === 0 && !streamingText && !isThinking ? (
             <p className="py-8 text-center font-mono text-[0.62rem] uppercase tracking-[0.24em] text-ink-faint">
               Say something to start
             </p>
           ) : (
             <div className="space-y-3">
-              {history.map((turn, i) => (
+              {filteredHistory.map((turn, i) => (
                 <div
                   key={i}
                   className={`flex animate-fade-in ${turn.role === "user" ? "justify-end" : "justify-start"}`}
@@ -186,20 +275,20 @@ export function BottomDock({
                       <span className="mb-0.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
                         {formatTime(turn.ts)}
                       </span>
-                      {turn.text}
+                      {searchOpen ? highlightMatches(turn.text, searchQuery) : turn.text}
                     </div>
                   ) : (
                     <div className="max-w-[85%] py-2.5 pl-3 text-sm leading-relaxed text-ink-dim" style={{ borderLeft: "2px solid var(--aera-border-strong)" }}>
                       <span className="mb-0.5 block font-mono text-[0.6rem] uppercase tracking-wider text-ink-faint">
                         {formatTime(turn.ts)}
                       </span>
-                      {turn.text}
+                      {searchOpen ? highlightMatches(turn.text, searchQuery) : turn.text}
                     </div>
                   )}
                 </div>
               ))}
 
-              {isThinking && !streamingText && (
+              {!searchOpen && isThinking && !streamingText && (
                 <div className="flex animate-fade-in justify-start">
                   <div className="flex items-center gap-1.5 py-2">
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full" style={{ background: "rgb(var(--aera-ink))" }} />
@@ -209,7 +298,7 @@ export function BottomDock({
                 </div>
               )}
 
-              {streamingText && (
+              {!searchOpen && streamingText && (
                 <div className="flex animate-fade-in justify-start">
                   <div className="max-w-[85%] py-2.5 pl-3 text-sm leading-relaxed text-ink-dim" style={{ borderLeft: "2px solid var(--aera-border-strong)" }}>
                     {streamingText}
@@ -220,7 +309,7 @@ export function BottomDock({
             </div>
           )}
 
-          {suggestions.length > 0 && showMessages && (
+          {!searchOpen && suggestions.length > 0 && showMessages && (
             <div className="flex flex-wrap gap-2 pt-3">
               {suggestions.map((s, i) => (
                 <button
