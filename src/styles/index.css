@@ -20,6 +20,23 @@
     color-scheme: dark;
   }
 
+  /*
+   * Some browsers only honor color-scheme when it's set on the control
+   * itself, not just the root — otherwise the dropdown list still renders
+   * with the OS light theme (white options). .fx-native-dark makes it
+   * explicit on every <select>.
+   */
+  select,
+  input[type="color"],
+  input[type="range"],
+  input[type="checkbox"] {
+    color-scheme: dark;
+  }
+
+  .fx-native-dark {
+    color-scheme: dark;
+  }
+
   body {
     background:
       radial-gradient(900px 600px at 50% 15%, rgba(110, 168, 255, 0.1), transparent 60%),
@@ -165,6 +182,13 @@
     );
     background-size: 200% 100%;
     @apply animate-skeleton-shimmer;
+  }
+
+  /* Avatar loader ring — spins while the GLB model is being fetched/parsed */
+  .fx-loader-ring {
+    border: 3px solid rgba(110, 168, 255, 0.18);
+    border-top-color: rgba(110, 168, 255, 0.95);
+    @apply animate-spin;
   }
 
   /* Mic level meter ring — radius driven by a CSS var set from the AnalyserNode, no re-renders */

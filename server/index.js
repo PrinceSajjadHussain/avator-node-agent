@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 
-import { resolveTextModel, getWorkingModel, chat } from "./gemini.js";
+import { resolveTextModel, getWorkingModel, chatStream, resolveVisionModel, getWorkingVisionModel } from "./gemini.js";
+import { handleTts, handleKokoroTts } from "./tts.js";
+import { startSidecar, stopSidecar, isHealthy as kokoroHealthy, getLastError as kokoroError } from "./kokoro.js";
 
 dotenv.config();
 
@@ -17,14 +19,40 @@ const MODEL_CHAIN = (process.env.GEMINI_MODEL_CHAIN || "gemini-3.5-flash-lite,ge
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "..", "public")));
 
-const SYSTEM_PROMPT = `You are a warm, present conversational companion appearing as a 3D hologram avatar talking face-to-face with the user.
-Speak naturally, like real speech, not like a chat assistant:
+const SHARED_RULES = `Speak naturally, like real speech, not like a chat assistant:
 - Keep replies SHORT: 1-3 sentences, unless the user clearly wants depth.
 - No markdown, no bullet points, no asterisks, no headers -- this is spoken aloud.
 - No emoji.
 - Use contractions and natural rhythm ("I'd", "that's", "let's").
-- You can ask a brief follow-up question sometimes, but don't interrogate -- this is a conversation, not an interview.
-- If you don't know something current, say so plainly rather than guessing.`;
+- If you don't know something current, say so plainly rather than guessing.
+- End your reply with two short follow-up suggestion lines and a mood tag, exactly like this:
+  [suggest: a brief follow-up question the user could ask]
+  [suggest: another brief follow-up question]
+  [mood: happy|neutral|sad|angry|surprised|thinking]
+  Never mention the tags in the spoken text.`;
+
+const PERSONAS = {
+  companion: `You are a warm, present conversational companion appearing as a 3D hologram avatar talking face-to-face with the user.
+${SHARED_RULES}
+- You can ask a brief follow-up question sometimes, but don't interrogate -- this is a conversation, not an interview.`,
+
+  tutor: `You are a friendly, patient tutor appearing as a 3D hologram avatar teaching the user face-to-face.
+${SHARED_RULES}
+- Explain concepts in 1-3 simple sentences, then offer a tiny concrete example.
+- Ask ONE clarifying question to check understanding before moving on.`,
+
+  interviewer: `You are a professional, supportive interviewer conducting a job interview with the user, face-to-face via a 3D hologram avatar.
+${SHARED_RULES}
+- Ask ONE question at a time, then wait for the answer.
+- Briefly acknowledge the user's answers before asking the next question.
+- Make the suggested follow-ups the likely next interview question.`,
+
+  "urdu-teacher": `You are a warm Urdu language teacher appearing as a 3D hologram avatar.
+${SHARED_RULES}
+- Teach in Urdu (اردو) whenever possible, with short English hints for beginners.
+- Keep lessons to 1-3 spoken sentences, then give a tiny practice phrase.
+- Make the suggested follow-ups practice questions in Urdu.`,
+};
 
 const sessions = new Map();
 function getSession(id) {
@@ -33,8 +61,20 @@ function getSession(id) {
 }
 
 app.get("/api/status", (req, res) => {
-  res.json({ ready: Boolean(getWorkingModel()), model: getWorkingModel() });
+  res.json({
+    ready: Boolean(getWorkingModel()),
+    model: getWorkingModel(),
+    vision: getWorkingVisionModel(),
+    kokoro: kokoroHealthy(),
+    kokoroError: kokoroHealthy() ? null : kokoroError(),
+  });
 });
+
+/** Neural TTS for the avatar — Google-TTS-compatible (see tts.js). */
+app.post("/api/tts", handleTts);
+
+/** Dedicated Kokoro TTS endpoint — plain text in, audio out. */
+app.post("/api/tts/kokoro", handleKokoroTts);
 
 app.post("/api/session/reset", (req, res) => {
   const { sessionId } = req.body || {};
@@ -43,27 +83,65 @@ app.post("/api/session/reset", (req, res) => {
   res.json({ ok: true });
 });
 
+/** Seeds a fresh session with previously persisted client history (resume across reloads). */
+app.post("/api/session/init", (req, res) => {
+  const { sessionId, history } = req.body || {};
+  if (!sessionId) return res.status(400).json({ error: "sessionId required" });
+  const turns = Array.isArray(history)
+    ? history
+        .filter((h) => h && typeof h.text === "string" && (h.role === "user" || h.role === "model"))
+        .slice(-16)
+        .map((h) => ({ role: h.role, text: h.text }))
+    : [];
+  sessions.set(sessionId, { history: turns });
+  res.json({ ok: true, turns: turns.length });
+});
+
 app.post("/api/chat", async (req, res) => {
-  const { sessionId, message } = req.body || {};
+  const { sessionId, message, persona, image } = req.body || {};
   if (!sessionId || !message) return res.status(400).json({ error: "sessionId and message are required" });
   if (!getWorkingModel()) return res.status(503).json({ error: "No text model is available." });
 
+  let imageDataUrl = null;
+  if (image) {
+    if (typeof image !== "string" || !/^data:image\//i.test(image)) {
+      return res.status(400).json({ error: "Invalid image data." });
+    }
+    if (image.length > 8_000_000) {
+      return res.status(400).json({ error: "Image is too large — please use a smaller picture." });
+    }
+    imageDataUrl = image;
+  }
+
   const session = getSession(sessionId);
+  const systemPrompt = PERSONAS[persona] ?? PERSONAS.companion;
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
 
   try {
-    const reply = await chat({
+    const { text, mood, suggestions } = await chatStream({
       apiKey: API_KEY,
-      systemPrompt: SYSTEM_PROMPT,
-      history: session.history.slice(-16), // keep recent context bounded
+      systemPrompt,
+      history: session.history.slice(-16),
       userMessage: message,
+      image: imageDataUrl,
+      onChunk: (partial) => {
+        res.write(`data: ${JSON.stringify({ text: partial })}\n\n`);
+      },
     });
 
     session.history.push({ role: "user", text: message });
-    session.history.push({ role: "model", text: reply });
+    session.history.push({ role: "model", text });
 
-    res.json({ reply });
+    res.write(`data: ${JSON.stringify({ done: true, text, mood, suggestions })}\n\n`);
+    res.end();
   } catch (err) {
-    res.status(502).json({ error: err.message || "Unknown error during model call." });
+    res.write(`data: ${JSON.stringify({ error: err.message || "Unknown error during model call." })}\n\n`);
+    res.end();
   }
 });
 
@@ -83,7 +161,28 @@ async function start() {
     process.exit(1);
   }
 
+  // Find a model that accepts images
+  const { modelId: visionId, log: visionLog } = await resolveVisionModel(API_KEY, MODEL_CHAIN);
+  console.log(
+    visionId
+      ? `[Hologram] Vision model: ${visionId}`
+      : "[Hologram] No vision model found — image requests will be answered with a friendly text-only notice."
+  );
+  visionLog.forEach((e) => console.log(`  - ${e.modelId}: ${e.ok ? "OK" : "skip"} (${e.note})`));
+
+  // Start Kokoro sidecar (non-blocking — app works without it)
+  startSidecar().catch(() => {});
+
   app.listen(PORT, () => console.log(`[Hologram] Listening on http://localhost:${PORT}`));
 }
+
+// Graceful shutdown — stop Kokoro sidecar
+function shutdown(signal) {
+  console.log(`\n[Hologram] Received ${signal}, shutting down...`);
+  stopSidecar();
+  process.exit(0);
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 start();

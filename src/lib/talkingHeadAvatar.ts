@@ -1,4 +1,8 @@
-import type { AvatarHandle, SttLang } from "../types";
+import * as THREE from "three";
+import type { AvatarAppearance, AvatarGender, AvatarHandle, AvatarPreset, Emotion, SpeechStreamHandle, SttLang } from "../types";
+import { DEFAULT_APPEARANCE, isValidGlbUrl, voiceGender } from "../types";
+import { detectMood } from "./mood";
+import { probeTts, resolveTtsVoice } from "./remoteTts";
 
 const TALKINGHEAD_MODULE_URL = "https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@1.7/modules/talkinghead.mjs";
 
@@ -9,7 +13,7 @@ const TALKINGHEAD_MODULE_URL = "https://cdn.jsdelivr.net/gh/met4citizen/TalkingH
  * interface is intentionally narrow rather than `any`.
  */
 interface TalkingHeadOptions {
-  ttsEndpoint: null;
+  ttsEndpoint: string;
   lipsyncModules: string[];
   lipsyncLang: string;
   cameraView: string;
@@ -18,17 +22,32 @@ interface TalkingHeadOptions {
   cameraZoomEnable: boolean;
   avatarMood: string;
   modelFPS: number;
+  /** Built-in idle/speaking life (eye contact + head motion) — from the TalkingHead README. */
+  avatarIdleEyeContact?: number;
+  avatarIdleHeadMove?: number;
+  avatarSpeakingEyeContact?: number;
+  avatarSpeakingHeadMove?: number;
+  modelMovementFactor?: number;
+  /** Google-TTS-compatible neural voice endpoint served by our own backend. */
+  ttsLang: string;
+  ttsVoice: string;
+  ttsRate: number;
+  ttsTrimStart?: number;
+  ttsTrimEnd?: number;
 }
 
 interface ShowAvatarOptions {
   url: string;
   body: string;
   lipsyncLang: string;
+  baseline?: Record<string, number>;
+  retarget?: Record<string, unknown>;
 }
 
 interface ThreeRendererLike {
   setClearColor?: (color: number, alpha: number) => void;
   domElement?: HTMLElement;
+  dispose?: () => void;
 }
 interface ThreeSceneLike {
   background: unknown;
@@ -38,13 +57,22 @@ interface ThreeSceneLike {
 interface TalkingHeadInstance {
   renderer?: ThreeRendererLike;
   scene?: ThreeSceneLike;
-  audioCtx?: { state: string; resume: () => Promise<void> };
+  audioCtx?: { state: string; resume: () => Promise<void>; close?: () => Promise<void> };
+  stop?: () => void;
   showAvatar: (opts: ShowAvatarOptions) => Promise<void>;
   setFixedValue?: (name: string, value: number | null) => void;
   playGesture?: (name: string, seconds: number, mirror: boolean, transitionMs: number) => void;
   stopGesture?: (transitionMs: number) => void;
   setMood?: (mood: string) => void;
+  setBlinking?: (enable: boolean) => void;
   stopSpeaking?: () => void;
+  pauseSpeaking?: () => void;
+  /** Full pipeline: SSML + per-word visemes + (via ttsEndpoint) audio. */
+  speakText?: (s: string, opt?: Record<string, unknown>, onsubtitles?: (s: string) => void) => void;
+  isSpeaking?: boolean;
+  speechQueue?: unknown[];
+  audioPlaylist?: unknown[];
+  isAudioPlaying?: boolean;
 }
 
 interface TalkingHeadCtor {
@@ -56,11 +84,12 @@ interface TalkingHeadModule {
 }
 
 /**
- * Real humanoid avatar candidates, tried in order. GLB files with
- * Mixamo-compatible rigs + ARKit/Oculus viseme blend shapes, which is
- * what TalkingHead needs to animate a face and lip-sync.
+ * Known-good GLB models used as fallback chain when the chosen preset (or a
+ * custom URL) fails to load. GLB files with Mixamo-compatible rigs + ARKit/
+ * Oculus viseme blend shapes, which is what TalkingHead needs to animate a
+ * face and lip-sync.
  */
-const AVATAR_CANDIDATES: { url: string; body: string }[] = [
+const FALLBACK_AVATARS: Pick<AvatarPreset, "url" | "body">[] = [
   {
     url: "https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@main/avatars/brunette.glb",
     body: "F",
@@ -78,37 +107,43 @@ const VISEME_CYCLE = [
 ];
 
 const URDU_ARABIC_SCRIPT_RE = /[\u0600-\u06FF]/;
+const DEVANAGARI_SCRIPT_RE = /[\u0900-\u097F]/;
 const GESTURES = ["handup", "index", "ok", "thumbup", "side", "shrug"];
 
+/** Maps our app-level emotions onto TalkingHead's mood names. */
+const MOOD_BY_EMOTION: Record<Emotion, string> = {
+  neutral: "neutral",
+  happy: "happy",
+  sad: "sad",
+  angry: "angry",
+  surprised: "fear",
+  thinking: "neutral",
+};
+
 function resolveSpeechLang(text: string, requestedLang: SttLang | undefined): SttLang {
+  if (DEVANAGARI_SCRIPT_RE.test(text)) return "hi-IN";
   if (URDU_ARABIC_SCRIPT_RE.test(text)) return "ur-PK";
   return requestedLang || "en-US";
 }
 
-function pickVoice(lang: SttLang): SpeechSynthesisVoice | null {
+function pickVoice(lang: SttLang, gender?: AvatarGender | null): SpeechSynthesisVoice | null {
   const voices = window.speechSynthesis.getVoices();
   if (!voices.length) return null;
-  if (lang.startsWith("ur")) {
-    return (
-      voices.find((v) => /^ur/i.test(v.lang)) ||
-      voices.find((v) => /^hi/i.test(v.lang)) ||
-      voices.find((v) => /^ar/i.test(v.lang)) ||
-      voices.find((v) => v.default) ||
-      voices[0]
-    );
+  const prefix = lang.slice(0, 2).toLowerCase();
+  const byLang = voices.filter((v) => v.lang.toLowerCase().startsWith(prefix));
+  if (gender) {
+    const gendered =
+      byLang.find((v) => voiceGender(v.name) === gender) ?? voices.find((v) => voiceGender(v.name) === gender);
+    if (gendered) return gendered;
   }
-  return (
-    voices.find((v) => /en-US|en-GB/.test(v.lang) && /Natural|Google|Neural/i.test(v.name)) ||
-    voices.find((v) => /^en/i.test(v.lang)) ||
-    voices.find((v) => v.default) ||
-    voices[0]
-  );
-}
-
-function detectMood(text: string): string {
-  if (/[!]|great|awesome|zabardast|khushi|amazing|love it|excited|😄|😊|😁/i.test(text)) return "happy";
-  if (/sorry|unfortunately|sad|afsos|dukh|😢|😞/i.test(text)) return "sad";
-  return "neutral";
+  if (byLang.length) {
+    const natural = byLang.find((v) => /Natural|Google|Neural/i.test(v.name));
+    return natural ?? byLang[0];
+  }
+  if (prefix === "ur" || prefix === "hi" || prefix === "ar") {
+    return voices.find((v) => /^(ur|hi|ar)/i.test(v.lang)) || voices.find((v) => v.default) || voices[0];
+  }
+  return voices.find((v) => v.default) || voices[0];
 }
 
 function pickGesture(text: string): string {
@@ -118,10 +153,51 @@ function pickGesture(text: string): string {
   return GESTURES[Math.floor(Math.random() * GESTURES.length)];
 }
 
-/** Preferred voice / speech rate, settable from the settings panel at runtime. */
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/** Preferred voice / speech rate / volume / appearance, settable from the settings panel at runtime. */
 export interface SpeechPreferences {
   voiceURI: string | null;
   rate: number;
+  volume?: number;
+  appearance?: AvatarAppearance;
+  reducedMotion?: boolean;
+  /** Which GLB to show (plus TalkingHead tweaks). Null/absent = fallback list. */
+  avatar?: Pick<AvatarPreset, "url" | "body" | "baseline" | "retarget" | "gender"> | null;
+  /** Voice tone to prefer when the user left the voice on Auto. */
+  gender?: AvatarGender | null;
+  /** Use the server's neural TTS (edge-tts) instead of Web Speech voices. */
+  neuralVoice?: boolean;
+}
+
+/**
+ * Caches GLB models in the Cache API so page reloads / avatar switches are
+ * near-instant instead of re-downloading multi-megabyte models. Falls back
+ * to the raw URL if caching or fetching fails for any reason.
+ */
+const glbObjectUrls = new Map<string, string>();
+
+async function cachedModelUrl(url: string): Promise<string> {
+  const existing = glbObjectUrls.get(url);
+  if (existing) return existing;
+  const isRemote = /^https?:/i.test(url);
+  if (!isRemote) return url;
+  try {
+    const cache = await caches.open("aera-avatar-glbs-v1");
+    let res = await cache.match(url);
+    if (!res) {
+      res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await cache.put(url, res.clone());
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(new Blob([blob], { type: "model/gltf-binary" }));
+    glbObjectUrls.set(url, objectUrl);
+    return objectUrl;
+  } catch (err) {
+    console.warn("[aera] GLB cache miss (loading from network):", err);
+    return url;
+  }
 }
 
 /**
@@ -139,7 +215,7 @@ export async function createRealAvatar(
   const { TalkingHead } = mod;
 
   const head = new TalkingHead(container, {
-    ttsEndpoint: null,
+    ttsEndpoint: "/api/tts",
     lipsyncModules: ["en"],
     lipsyncLang: "en",
     cameraView: "mid",
@@ -148,13 +224,41 @@ export async function createRealAvatar(
     cameraZoomEnable: true,
     avatarMood: "neutral",
     modelFPS: 30,
+    // natural life straight from the TalkingHead options: eye contact + head
+    // motion while idle and while speaking
+    avatarIdleEyeContact: 0.35,
+    avatarIdleHeadMove: 0.6,
+    avatarSpeakingEyeContact: 0.75,
+    avatarSpeakingHeadMove: 0.7,
+    modelMovementFactor: 1,
+    // our backend serves Google-TTS-compatible neural audio; TalkingHead
+    // fetches it per sentence and aligns visemes to the audio timepoints
+    ttsLang: "en-US",
+    ttsVoice: "en-US-JennyNeural",
+    ttsRate: 1,
+    ttsTrimStart: 0,
+    ttsTrimEnd: 400,
   });
 
   let lastError: unknown = null;
   let loaded = false;
-  for (const candidate of AVATAR_CANDIDATES) {
+  const chosen = getPrefs().avatar;
+  const candidates: ShowAvatarOptions[] = [];
+  if (chosen && isValidGlbUrl(chosen.url)) {
+    candidates.push({
+      url: chosen.url,
+      body: chosen.body ?? "F",
+      lipsyncLang: "en",
+      baseline: chosen.baseline,
+      retarget: chosen.retarget,
+    });
+  }
+  for (const fallback of FALLBACK_AVATARS) {
+    candidates.push({ url: fallback.url, body: fallback.body, lipsyncLang: "en" });
+  }
+  for (const candidate of candidates) {
     try {
-      await head.showAvatar({ url: candidate.url, body: candidate.body, lipsyncLang: "en" });
+      await head.showAvatar({ ...candidate, url: await cachedModelUrl(candidate.url) });
       loaded = true;
       break;
     } catch (err) {
@@ -179,6 +283,136 @@ export async function createRealAvatar(
     }
   }
   makeBackgroundTransparent();
+
+  // natural idle life: blinking + occasional subtle gestures while silent
+  let disposed = false;
+  let speakingNow = false;
+  let idleGestureTimer: number | undefined;
+  try {
+    head.setBlinking?.(true);
+  } catch {
+    /* optional — some rigs ignore it */
+  }
+
+  function startIdleGestures() {
+    if (idleGestureTimer !== undefined || !canGesture || disposed) return;
+    const schedule = () => {
+      idleGestureTimer = window.setTimeout(() => {
+        idleGestureTimer = undefined;
+        if (speakingNow || disposed) return;
+        try {
+          const gesture = GESTURES[Math.floor(Math.random() * GESTURES.length)];
+          head.playGesture?.(gesture, 1.1 + Math.random() * 0.9, Math.random() < 0.5, 400);
+        } catch {
+          /* ignore */
+        }
+        schedule();
+      }, 6000 + Math.random() * 6000);
+    };
+    schedule();
+  }
+  function stopIdleGestures() {
+    if (idleGestureTimer !== undefined) {
+      window.clearTimeout(idleGestureTimer);
+      idleGestureTimer = undefined;
+    }
+  }
+
+  // ---- server neural TTS: TalkingHead's own audio + viseme pipeline ----
+  // When available, speech goes through /api/tts (edge-tts neural voices).
+  // TalkingHead then fetches audio per sentence, plays it through its Web
+  // Audio graph and drives the lips from word-aligned timepoints — the most
+  // realistic, truly synced option. Web Speech + our word pulses remain the
+  // fallback.
+  let remoteTtsAvailable = false;
+  try {
+    remoteTtsAvailable = await probeTts();
+  } catch {
+    remoteTtsAvailable = false;
+  }
+
+  const canSpeakText = typeof head.speakText === "function";
+
+  function useRemoteTts(): boolean {
+    if (!canSpeakText || getPrefs().neuralVoice === false) return false;
+    // The probe may have failed during a server restart — re-probe lazily
+    // (throttled inside remoteTts.ts) so neural voices kick in as soon as
+    // the backend is back, without a page reload.
+    if (!remoteTtsAvailable) {
+      void probeTts().then((ok) => {
+        if (ok) remoteTtsAvailable = true;
+      });
+    }
+    return remoteTtsAvailable;
+  }
+
+  /** Forces the mouth fully closed after speech (jawOpen is a standard TalkingHead fixed value). */
+  function closeMouth() {
+    releaseViseme();
+    try {
+      head.setFixedValue?.("jawOpen", 0);
+    } catch {
+      /* some rigs lack jawOpen; ignore */
+    }
+  }
+
+  /**
+   * Resolves once TalkingHead's speech queue and audio playlist drain.
+   * graceMs: how long the engine must be quiet before resolving — this
+   * absorbs the async window between speakText() and the audio actually
+   * being queued, so a brand-new stream isn't finished before it starts.
+   */
+  function waitForSilence(graceMs = 0, moreComing?: () => boolean): Promise<void> {
+    return new Promise((resolve) => {
+      const started = performance.now();
+      let lastBusySeenAt = performance.now();
+      const tick = () => {
+        if (moreComing?.()) {
+          window.setTimeout(tick, 200);
+          return;
+        }
+        const busy =
+          head.isSpeaking === true ||
+          (head.speechQueue?.length ?? 0) > 0 ||
+          (head.audioPlaylist?.length ?? 0) > 0 ||
+          head.isAudioPlaying === true;
+        if (busy) lastBusySeenAt = performance.now();
+        const quietLongEnough = performance.now() - lastBusySeenAt >= graceMs;
+        const timedOut = performance.now() - started > 120000;
+        if ((!busy && quietLongEnough) || timedOut) {
+          resolve();
+        } else {
+          window.setTimeout(tick, 200);
+        }
+      };
+      tick();
+    });
+  }
+
+  function remoteSpeechOptions(text: string, lang: SttLang, mood: Emotion | null | undefined, rate?: number) {
+    const prefs = getPrefs();
+    const gender = prefs.gender ?? prefs.avatar?.gender ?? null;
+    return {
+      ttsLang: lang,
+      ttsVoice: resolveTtsVoice(lang, gender),
+      ttsRate: rate ?? prefs.rate ?? 1.02,
+      avatarMood: MOOD_BY_EMOTION[mood ?? detectMood(text)] ?? "neutral",
+      avatarMute: false,
+    };
+  }
+
+  function stopRemoteSpeech() {
+    try {
+      head.stopSpeaking?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      head.pauseSpeaking?.();
+    } catch {
+      /* ignore */
+    }
+  }
 
   function setListening(_v: boolean) {
     /* handled via CSS state on the widget; TalkingHead has no listening pose */
@@ -222,17 +456,117 @@ export async function createRealAvatar(
     }
     currentViseme = null;
   }
-  function pulseMouth() {
-    const name = VISEME_CYCLE[Math.floor(Math.random() * VISEME_CYCLE.length)];
-    applyViseme(name, 0.55 + Math.random() * 0.4);
+  // --- word-driven lip sync ------------------------------------------------
+  // When the speech engine reports a word boundary we mouth that word's
+  // actual viseme (vowels open the mouth, "m"/"b"/"p" round the lips, etc.)
+  // instead of a random shape. The timer below is only a fallback for
+  // engines/browsers that never fire boundary events.
+  const LATIN_WORD_RE = /[A-Za-zÀ-ÖØ-öø-ÿ]+/g;
+
+  const VOWEL_VISEMES: Record<string, string> = {
+    a: "viseme_aa",
+    e: "viseme_E",
+    i: "viseme_I",
+    o: "viseme_O",
+    u: "viseme_U",
+    y: "viseme_E",
+  };
+
+  const CONSONANT_VISEMES: Record<string, string> = {
+    b: "viseme_PP",
+    m: "viseme_PP",
+    p: "viseme_PP",
+    w: "viseme_PP",
+    f: "viseme_FF",
+    v: "viseme_FF",
+    t: "viseme_DD",
+    d: "viseme_DD",
+    k: "viseme_kk",
+    g: "viseme_kk",
+    c: "viseme_kk",
+    q: "viseme_kk",
+    x: "viseme_kk",
+    n: "viseme_nn",
+    l: "viseme_nn",
+    r: "viseme_RR",
+    s: "viseme_SS",
+    z: "viseme_SS",
+    j: "viseme_CH",
+  };
+
+  function visemeForWord(word: string): string {
+    const letters = word.toLowerCase().replace(/[^a-z]/g, "");
+    if (!letters) return VISEME_CYCLE[Math.floor(Math.random() * VISEME_CYCLE.length)];
+    if (/th/.test(letters)) return "viseme_TH";
+    if (/ch|sh/.test(letters)) return "viseme_CH";
+    const vowel = letters.match(/[aeiouy]/);
+    if (vowel) return VOWEL_VISEMES[vowel[0]] ?? "viseme_aa";
+    return CONSONANT_VISEMES[letters[0]] ?? VISEME_CYCLE[Math.floor(Math.random() * VISEME_CYCLE.length)];
+  }
+
+  function wordAtChar(text: string, charIndex: number | undefined): string | undefined {
+    if (charIndex === undefined || charIndex < 0) return undefined;
+    LATIN_WORD_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = LATIN_WORD_RE.exec(text))) {
+      if (charIndex >= m.index && charIndex < m.index + m[0].length) return m[0];
+    }
+    return undefined;
+  }
+
+  function pulseWord(word?: string) {
+    const name = word ? visemeForWord(word) : VISEME_CYCLE[Math.floor(Math.random() * VISEME_CYCLE.length)];
+    applyViseme(name, 0.5 + Math.random() * 0.45);
   }
 
   const canGesture = typeof head.playGesture === "function";
   const canMood = typeof head.setMood === "function";
 
-  function animateForSpeech(text: string, approxDurationSec: number) {
+  let activeStream: { abort: () => void } | null = null;
+
+  function setEmotion(e: Emotion) {
+    if (!canMood) return;
     try {
-      if (canMood) head.setMood?.(detectMood(text));
+      head.setMood?.(MOOD_BY_EMOTION[e] ?? "neutral");
+    } catch (err) {
+      console.warn("[aera] setMood failed:", err);
+    }
+  }
+
+  let appliedAppearanceKey: string | null = null;
+  function setAppearance(a: AvatarAppearance) {
+    const key = `${a.skin}\u0000${a.hair}\u0000${a.outfit}\u0000${a.eye}`;
+    if (key === appliedAppearanceKey) return;
+    appliedAppearanceKey = key;
+    try {
+      const scene = head.scene as unknown as { traverse?: (cb: (obj: unknown) => void) => void } | null | undefined;
+      if (!scene?.traverse) return;
+      scene.traverse((obj) => {
+        const mesh = obj as { material?: unknown; name?: string };
+        const mat = mesh.material as { name?: string; color?: { set: (c: THREE.Color) => void } } | null | undefined;
+        if (!mat || typeof mat.color?.set !== "function") return;
+        const name = (mat.name || mesh.name || "").toLowerCase();
+        const hex = /skin|face|head/.test(name)
+          ? a.skin
+          : /hair|brow|eyebrow/.test(name)
+            ? a.hair
+            : /cloth|dress|outfit|top|shirt|jacket|coat|denim|jeans|pants|skirt|torso|sweater|sock|shoe|boot|body|sleeve|collar|necklace/.test(name)
+              ? a.outfit
+              : /eye|pupil|iris|glasses/.test(name)
+                ? a.eye
+                : null;
+        if (hex) mat.color.set(new THREE.Color(hex));
+      });
+    } catch (err) {
+      console.warn("[aera] avatar appearance tint failed:", err);
+    }
+  }
+  setAppearance(getPrefs().appearance ?? DEFAULT_APPEARANCE);
+  startIdleGestures();
+
+  function animateForSpeech(text: string, approxDurationSec: number, mood: Emotion | null | undefined) {
+    try {
+      setEmotion(mood ?? detectMood(text));
     } catch (err) {
       console.warn("[aera] setMood failed:", err);
     }
@@ -260,40 +594,306 @@ export async function createRealAvatar(
     }
   }
 
-  function speak(text: string, opts: { rate?: number; lang?: SttLang } = {}): Promise<void> {
+  /**
+   * Streaming speech: appends short text chunks as they arrive without
+   * cancelling what's already speaking. `done` resolves once every appended
+   * utterance has finished, so callers can await it before going idle.
+   */
+  function startStream(opts: { lang?: SttLang } = {}): SpeechStreamHandle {
+    abortActiveStream();
+    speakingNow = true;
+    stopIdleGestures();
+    resumeAudio();
+    window.speechSynthesis.cancel();
+    stopRemoteSpeech();
+    window.clearInterval(mouthTimer);
+    releaseViseme();
+
+    const prefs = getPrefs();
+    let settled = false;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const finishAll = () => {
+      if (settled) return;
+      settled = true;
+      if (activeStream === stream) activeStream = null;
+      window.clearInterval(mouthTimer);
+      closeMouth();
+      resetAnimationState();
+      speakingNow = false;
+      startIdleGestures();
+      resolveDone();
+    };
+
+    // ---- remote (server neural voices): TalkingHead fetches audio per
+    // sentence and lip-syncs from word-aligned timepoints ----
+    if (useRemoteTts()) {
+      let pendingText = "";
+      let flushTimer: number | undefined;
+      let speechStarted = false;
+      let waiting = false;
+      let firstChunkAt = 0;
+      // true between speakText() and the audio actually starting to play —
+      // prevents waitForSilence resolving during the async TTS fetch window
+      let audioInFlight = false;
+
+      // If the reply turns out to be empty (no deltas ever appended), don't
+      // let the stream's `done` promise hang forever.
+      const noSpeechWatchdog = window.setTimeout(() => {
+        if (!speechStarted && !settled) finishAll();
+      }, 20000);
+
+      const startWaiting = () => {
+        if (waiting || settled) return;
+        waiting = true;
+        void waitForSilence(
+          1200,
+          () => pendingText.length > 0 || flushTimer !== undefined || audioInFlight
+        ).then(finishAll);
+      };
+
+      const flush = () => {
+        flushTimer = undefined;
+        if (settled || !pendingText) return;
+        const chunk = pendingText;
+        pendingText = "";
+        speechStarted = true;
+        window.clearTimeout(noSpeechWatchdog);
+        const lang = resolveSpeechLang(chunk, opts.lang);
+        const mood = detectMood(chunk);
+        try {
+          setEmotion(mood);
+          audioInFlight = true;
+          head.speakText?.(chunk, remoteSpeechOptions(chunk, lang, mood));
+          const watchFlight = window.setInterval(() => {
+            if (head.isAudioPlaying === true || head.isSpeaking === true || (head.audioPlaylist?.length ?? 0) > 0) {
+              audioInFlight = false;
+              window.clearInterval(watchFlight);
+            }
+          }, 100);
+          window.setTimeout(() => {
+            audioInFlight = false;
+            window.clearInterval(watchFlight);
+          }, 10000);
+        } catch (err) {
+          audioInFlight = false;
+          console.warn("[aera] speakText failed:", err);
+        }
+        // Only start the silence poll after speech is actually queued —
+        // otherwise it resolves on the first tick and kills the stream.
+        startWaiting();
+      };
+
+      // Sentence-aware batching: text is grouped into whole sentences before
+      // hitting TTS, so the voice keeps a natural rhythm and never sounds
+      // chopped into artificial chunks with awkward pauses.
+      const SENTENCE_END_RE = /[.!?…]["')\]]?\s*$/;
+      const scheduleFlush = () => {
+        if (flushTimer !== undefined || settled) return;
+        flushTimer = window.setTimeout(() => {
+          flushTimer = undefined;
+          if (settled || !pendingText) return;
+          const sentenceDone = SENTENCE_END_RE.test(pendingText);
+          const sizeCapped = pendingText.length >= 300;
+          const timeCapped = Date.now() - firstChunkAt >= 6000;
+          if (sentenceDone || sizeCapped || timeCapped) {
+            flush();
+          } else {
+            scheduleFlush();
+          }
+        }, 250);
+      };
+
+      const stream: SpeechStreamHandle = {
+        append: (text) => {
+          if (settled || !text) return;
+          if (!pendingText) firstChunkAt = Date.now();
+          pendingText += (pendingText ? " " : "") + text;
+          scheduleFlush();
+        },
+        done,
+        abort: () => {
+          if (settled) return;
+          settled = true;
+          if (activeStream === stream) activeStream = null;
+          window.clearTimeout(flushTimer);
+          window.clearTimeout(noSpeechWatchdog);
+          stopRemoteSpeech();
+          closeMouth();
+          resetAnimationState();
+          speakingNow = false;
+          startIdleGestures();
+          resolveDone();
+        },
+      };
+      activeStream = stream;
+      return stream;
+    }
+
+    // ---- Web Speech streaming: one utterance at a time (pump) so Chrome
+    // never drops chunks enqueued while the previous one is starting ----
+    let bufferedText = "";
+    let utterBusy = false;
+    let pending = 0;
+
+    function pump() {
+      if (utterBusy || settled || !bufferedText) return;
+      const text = bufferedText;
+      bufferedText = "";
+      const lang = resolveSpeechLang(text, opts.lang);
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.rate = prefs.rate ?? 1.02;
+      utter.pitch = 1.0;
+      utter.volume = clamp01(prefs.volume ?? 1);
+      utter.lang = lang;
+      const voices = window.speechSynthesis.getVoices();
+      const preferred =
+        (prefs.voiceURI ? voices.find((v) => v.voiceURI === prefs.voiceURI) : null) ??
+        pickVoice(lang, prefs.gender ?? prefs.avatar?.gender ?? null);
+      if (preferred) utter.voice = preferred;
+
+      setEmotion(detectMood(text));
+      pending += 1;
+      utterBusy = true;
+      const finishOne = () => {
+        utterBusy = false;
+        pending -= 1;
+        if (pending <= 0 && bufferedText) {
+          window.setTimeout(pump, 0);
+        } else if (pending <= 0) {
+          finishAll();
+        }
+      };
+      utter.onstart = () => {
+        pulseWord();
+        mouthTimer = window.setInterval(() => pulseWord(), 110);
+      };
+      utter.onboundary = (event) => {
+        if (event.name === "word" || event.name === undefined) {
+          pulseWord(wordAtChar(utter.text, event.charIndex));
+        }
+      };
+      utter.onend = finishOne;
+      utter.onerror = finishOne;
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(utter);
+    }
+
+    const stream: SpeechStreamHandle = {
+      append: (text) => {
+        if (settled || !text) return;
+        bufferedText += (bufferedText ? " " : "") + text;
+        pump();
+      },
+      done,
+      abort: () => {
+        if (settled) return;
+        settled = true;
+        if (activeStream === stream) activeStream = null;
+        bufferedText = "";
+        window.speechSynthesis.cancel();
+        window.clearInterval(mouthTimer);
+        closeMouth();
+        resetAnimationState();
+        speakingNow = false;
+        startIdleGestures();
+        resolveDone();
+      },
+    };
+    activeStream = stream;
+    return stream;
+  }
+
+  function abortActiveStream() {
+    activeStream?.abort();
+    activeStream = null;
+  }
+
+  function speak(text: string, opts: { rate?: number; lang?: SttLang; mood?: Emotion | null } = {}): Promise<void> {
     return new Promise((resolve) => {
+      abortActiveStream();
+      speakingNow = true;
+      stopIdleGestures();
       resumeAudio();
       window.speechSynthesis.cancel();
+      stopRemoteSpeech();
       window.clearInterval(mouthTimer);
+      releaseViseme();
 
       const prefs = getPrefs();
       const effectiveLang = resolveSpeechLang(text, opts.lang);
+      const mood = opts.mood ?? detectMood(text);
+
+      // ---- remote neural voice: TalkingHead plays the audio and lip-syncs ----
+      if (useRemoteTts()) {
+        setEmotion(mood);
+        // speakText fetches audio asynchronously; until the audio actually
+        // starts playing the head looks "quiet", so without this guard
+        // waitForSilence would resolve during the fetch and the auto-listen
+        // mic would open while the voice is still talking (echo loop).
+        let audioInFlight = false;
+        try {
+          head.speakText?.(text, remoteSpeechOptions(text, effectiveLang, mood, opts.rate));
+          audioInFlight = true;
+          const watchFlight = window.setInterval(() => {
+            if (head.isAudioPlaying === true || head.isSpeaking === true || (head.audioPlaylist?.length ?? 0) > 0) {
+              audioInFlight = false;
+              window.clearInterval(watchFlight);
+            }
+          }, 100);
+          window.setTimeout(() => {
+            audioInFlight = false;
+            window.clearInterval(watchFlight);
+          }, 10000);
+        } catch (err) {
+          audioInFlight = false;
+          console.warn("[aera] speakText failed:", err);
+        }
+        void waitForSilence(1200, () => audioInFlight).then(() => {
+          closeMouth();
+          resetAnimationState();
+          speakingNow = false;
+          startIdleGestures();
+          resolve();
+        });
+        return;
+      }
+
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = opts.rate ?? prefs.rate ?? 1.02;
       utter.pitch = 1.0;
+      utter.volume = clamp01(prefs.volume ?? 1);
       utter.lang = effectiveLang;
 
       const voices = window.speechSynthesis.getVoices();
       const preferred =
-        (prefs.voiceURI ? voices.find((v) => v.voiceURI === prefs.voiceURI) : null) ?? pickVoice(effectiveLang);
+        (prefs.voiceURI ? voices.find((v) => v.voiceURI === prefs.voiceURI) : null) ??
+        pickVoice(effectiveLang, prefs.gender ?? prefs.avatar?.gender ?? null);
       if (preferred) utter.voice = preferred;
 
       const words = text.split(/\s+/).filter(Boolean).length;
-      animateForSpeech(text, Math.max(1.2, words / 2.6));
+      animateForSpeech(text, Math.max(1.2, words / 2.6), opts.mood);
 
       const finish = () => {
         window.clearInterval(mouthTimer);
-        releaseViseme();
+        closeMouth();
         resetAnimationState();
+        speakingNow = false;
+        startIdleGestures();
         resolve();
       };
 
       utter.onstart = () => {
-        pulseMouth();
-        mouthTimer = window.setInterval(pulseMouth, 110);
+        pulseWord();
+        mouthTimer = window.setInterval(() => pulseWord(), 110);
       };
       utter.onboundary = (event) => {
-        if (event.name === "word" || event.name === undefined) pulseMouth();
+        if (event.name === "word" || event.name === undefined) {
+          pulseWord(wordAtChar(utter.text, event.charIndex));
+        }
       };
       utter.onend = finish;
       utter.onerror = finish;
@@ -303,9 +903,13 @@ export async function createRealAvatar(
   }
 
   function stopSpeaking() {
+    abortActiveStream();
+    speakingNow = false;
+    startIdleGestures();
     window.speechSynthesis.cancel();
+    stopRemoteSpeech();
     window.clearInterval(mouthTimer);
-    releaseViseme();
+    closeMouth();
     resetAnimationState();
     try {
       head.stopSpeaking?.();
@@ -315,8 +919,46 @@ export async function createRealAvatar(
   }
 
   function dispose() {
+    disposed = true;
+    stopIdleGestures();
     stopSpeaking();
+    // TalkingHead appends its canvas to the container but never removes it
+    // or tears down its render loop — without this, switching avatars would
+    // leave the old canvas stacked on top and the new avatar invisible.
+    try {
+      head.stop?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      head.renderer?.dispose?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      const canvas = head.renderer?.domElement as HTMLElement | undefined;
+      if (canvas && canvas.parentElement === container) container.removeChild(canvas);
+    } catch {
+      /* ignore */
+    }
+    try {
+      void head.audioCtx?.close?.();
+    } catch {
+      /* ignore */
+    }
   }
 
-  return { mode: "real", setMouthOpen, setListening, setThinking, speak, stopSpeaking, resumeAudio, dispose };
+  return {
+    mode: "real",
+    setMouthOpen,
+    setListening,
+    setThinking,
+    setEmotion,
+    setAppearance,
+    startStream,
+    speak,
+    stopSpeaking,
+    resumeAudio,
+    dispose,
+  };
 }

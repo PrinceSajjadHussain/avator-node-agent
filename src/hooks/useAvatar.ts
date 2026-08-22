@@ -1,10 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createAvatar } from "../lib/avatarEngine";
-import type { AvatarHandle, AvatarMode, SttLang } from "../types";
+import type {
+  AvatarAppearance,
+  AvatarHandle,
+  AvatarMode,
+  AvatarPreset,
+  Emotion,
+  SpeechStreamHandle,
+  SttLang,
+} from "../types";
+
+const NOOP_STREAM: SpeechStreamHandle = {
+  append: () => {},
+  done: Promise.resolve(),
+  abort: () => {},
+};
 
 export interface UseAvatarOptions {
   voiceURI: string | null;
   rate: number;
+  volume: number;
+  appearance: AvatarAppearance;
+  reducedMotion: boolean;
+  /** Use the server's neural voices (edge-tts) when reachable. */
+  neuralVoice: boolean;
+  /** Which GLB to load; switching to a different model rebuilds the avatar. */
+  avatar: AvatarPreset;
 }
 
 export interface UseAvatarResult {
@@ -12,7 +33,8 @@ export interface UseAvatarResult {
   mode: AvatarMode | null;
   isLoading: boolean;
   loadError: string | null;
-  speak: (text: string, opts?: { lang?: SttLang }) => Promise<void>;
+  speak: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null }) => Promise<void>;
+  startStream: (opts?: { lang?: SttLang }) => SpeechStreamHandle;
   stopSpeaking: () => void;
   setListening: (v: boolean) => void;
   setThinking: (v: boolean) => void;
@@ -33,6 +55,8 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const avatarKey = options.avatar?.url ?? "none";
+
   useEffect(() => {
     if (!stageRef.current) return;
     let cancelled = false;
@@ -42,6 +66,12 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
     createAvatar(stageRef.current, () => ({
       voiceURI: optionsRef.current.voiceURI,
       rate: optionsRef.current.rate,
+      volume: optionsRef.current.volume,
+      appearance: optionsRef.current.appearance,
+      reducedMotion: optionsRef.current.reducedMotion ?? false,
+      neuralVoice: optionsRef.current.neuralVoice,
+      avatar: optionsRef.current.avatar,
+      gender: optionsRef.current.avatar?.gender ?? null,
     }))
       .then((handle) => {
         if (cancelled) {
@@ -65,13 +95,24 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
       cancelled = true;
       avatarRef.current?.dispose();
       avatarRef.current = null;
+      // remove any leftover canvases so the new avatar renders in place
+      if (stageRef.current) stageRef.current.innerHTML = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [avatarKey]);
+
+  useEffect(() => {
+    avatarRef.current?.setAppearance(options.appearance);
+  }, [options.appearance]);
+
+  const speak = useCallback((text: string, opts: { lang?: SttLang; mood?: Emotion | null } = {}) => {
+    if (!avatarRef.current) return Promise.resolve();
+    return avatarRef.current.speak(text, { ...opts, rate: optionsRef.current.rate });
   }, []);
 
-  const speak = useCallback((text: string, opts: { lang?: SttLang } = {}) => {
-    if (!avatarRef.current) return Promise.resolve();
-    return avatarRef.current.speak(text, { lang: opts.lang, rate: optionsRef.current.rate });
+  const startStream = useCallback((opts: { lang?: SttLang } = {}) => {
+    if (!avatarRef.current) return NOOP_STREAM;
+    return avatarRef.current.startStream(opts);
   }, []);
 
   const stopSpeaking = useCallback(() => {
@@ -90,5 +131,5 @@ export function useAvatar(options: UseAvatarOptions): UseAvatarResult {
     avatarRef.current?.resumeAudio();
   }, []);
 
-  return { stageRef, mode, isLoading, loadError, speak, stopSpeaking, setListening, setThinking, resumeAudio };
+  return { stageRef, mode, isLoading, loadError, speak, startStream, stopSpeaking, setListening, setThinking, resumeAudio };
 }

@@ -1,10 +1,19 @@
 import { forwardRef, useEffect, useImperativeHandle } from "react";
 import { useAvatar } from "../hooks/useAvatar";
 import { AvatarErrorBoundary } from "./AvatarErrorBoundary";
-import type { AvatarMode, SttLang, WidgetStateKind } from "../types";
+import type {
+  AvatarAppearance,
+  AvatarMode,
+  AvatarPreset,
+  Emotion,
+  SpeechStreamHandle,
+  SttLang,
+  WidgetStateKind,
+} from "../types";
 
 export interface AvatarStageHandle {
-  speak: (text: string, opts?: { lang?: SttLang }) => Promise<void>;
+  speak: (text: string, opts?: { lang?: SttLang; mood?: Emotion | null }) => Promise<void>;
+  startStream: (opts?: { lang?: SttLang }) => SpeechStreamHandle;
   stopSpeaking: () => void;
   resumeAudio: () => void;
   mode: AvatarMode | null;
@@ -14,6 +23,12 @@ interface AvatarStageProps {
   state: WidgetStateKind;
   voiceURI: string | null;
   rate: number;
+  volume: number;
+  appearance: AvatarAppearance;
+  reducedMotion: boolean;
+  neuralVoice: boolean;
+  avatar: AvatarPreset;
+  fullscreen?: boolean;
   onModeResolved?: (mode: AvatarMode, fallbackMessage: string | null) => void;
 }
 
@@ -24,13 +39,17 @@ interface AvatarStageProps {
  * speech without re-rendering this subtree.
  */
 export const AvatarStage = forwardRef<AvatarStageHandle, AvatarStageProps>(function AvatarStage(
-  { state, voiceURI, rate, onModeResolved },
+  { state, voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, avatar, fullscreen, onModeResolved },
   ref
 ) {
-  const { stageRef, mode, isLoading, loadError, speak, stopSpeaking, setListening, setThinking, resumeAudio } =
-    useAvatar({ voiceURI, rate });
+  const { stageRef, mode, isLoading, loadError, speak, startStream, stopSpeaking, setListening, setThinking, resumeAudio } =
+    useAvatar({ voiceURI, rate, volume, appearance, reducedMotion, neuralVoice, avatar });
 
-  useImperativeHandle(ref, () => ({ speak, stopSpeaking, resumeAudio, mode }), [speak, stopSpeaking, resumeAudio, mode]);
+  useImperativeHandle(
+    ref,
+    () => ({ speak, startStream, stopSpeaking, resumeAudio, mode }),
+    [speak, startStream, stopSpeaking, resumeAudio, mode]
+  );
 
   useEffect(() => {
     setListening(state === "listening");
@@ -43,7 +62,11 @@ export const AvatarStage = forwardRef<AvatarStageHandle, AvatarStageProps>(funct
   }, [mode]);
 
   return (
-    <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[20px]">
+    <div
+      className={`relative w-full overflow-hidden ${
+        fullscreen ? "h-full rounded-none" : "aspect-[3/4] rounded-[20px]"
+      }`}
+    >
       <div className="fx-stage-grid" aria-hidden="true" />
       <AvatarErrorBoundary>
         <div ref={stageRef} className="relative z-[2] h-full w-full" />
@@ -53,9 +76,11 @@ export const AvatarStage = forwardRef<AvatarStageHandle, AvatarStageProps>(funct
 
       {isLoading && (
         <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-3 rounded-[20px] bg-void-2/70">
-          <div className="fx-skeleton h-24 w-24 rounded-full" />
+          <div className="fx-loader-ring h-16 w-16 rounded-full" />
           <div className="fx-skeleton h-2 w-28 rounded-full" />
-          <p className="font-mono text-[0.6rem] uppercase tracking-widest text-ink-faint">Loading avatar…</p>
+          <p className="font-mono text-[0.6rem] uppercase tracking-widest text-ink-faint">
+            Loading avatar…
+          </p>
         </div>
       )}
     </div>

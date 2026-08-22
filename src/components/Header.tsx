@@ -1,13 +1,13 @@
-import type { SttLang } from "../types";
+import { STT_LANGS, type SttLang } from "../types";
 
 interface HeaderProps {
   sttLang: SttLang;
-  onToggleLang: () => void;
+  onLangChange: (lang: SttLang) => void;
   status: "pending" | "ready" | "error";
   onOpenSettings: () => void;
 }
 
-export function Header({ sttLang, onToggleLang, status, onOpenSettings }: HeaderProps) {
+export function Header({ sttLang, onLangChange, status, onOpenSettings }: HeaderProps) {
   return (
     <header className="flex items-center justify-between border-b border-line px-[clamp(1.25rem,3vw,2.5rem)] py-5">
       <div className="flex items-center gap-2.5">
@@ -15,18 +15,23 @@ export function Header({ sttLang, onToggleLang, status, onOpenSettings }: Header
         <span className="font-display text-lg font-semibold tracking-[0.18em] text-ink">AERA</span>
       </div>
       <div className="flex items-center gap-2.5">
-        <button
-          type="button"
-          onClick={onToggleLang}
-          title={sttLang === "en-US" ? "Switch to Urdu (ur-PK)" : "Switch to English (en-US)"}
-          className={`rounded-full border px-3 py-1.5 font-mono text-[0.62rem] uppercase tracking-widest transition-all duration-200 ${
+        <select
+          value={sttLang}
+          onChange={(e) => onLangChange(e.target.value as SttLang)}
+          title="Listening & speaking language"
+          aria-label="Language"
+          className={`fx-native-dark rounded-full border bg-white/[0.04] px-3 py-1.5 font-mono text-[0.62rem] uppercase tracking-widest transition-all duration-200 focus:outline-none ${
             sttLang !== "en-US"
               ? "border-cyan/45 bg-cyan/[0.14] text-cyan-bright"
-              : "border-line bg-white/[0.04] text-ink-dim hover:border-line-strong hover:text-cyan-bright"
+              : "border-line text-ink-dim hover:border-line-strong hover:text-cyan-bright"
           }`}
         >
-          {sttLang === "en-US" ? "EN" : "اردو"}
-        </button>
+          {STT_LANGS.map((l) => (
+            <option key={l.code} value={l.code} className="bg-void-2 text-ink">
+              {l.label}
+            </option>
+          ))}
+        </select>
         <button
           type="button"
           onClick={onOpenSettings}
