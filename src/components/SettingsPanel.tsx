@@ -1,5 +1,5 @@
 ﻿import { useEffect, useRef, useState } from "react";
-import type { AvatarAppearance, AvatarGender, MicMode, PersonaId, PttKey, SttLang, VoiceEngine } from "../types";
+import type { AvatarAppearance, AvatarGender, MicMode, PersonaId, PttKey, SttLang, VerticalId, VoiceEngine } from "../types";
 import {
   AVATAR_PRESET_BY_ID,
   AVATAR_PRESETS,
@@ -11,10 +11,12 @@ import {
   PERSONA_META,
   PTT_KEYS,
   STT_LANGS,
+  VERTICAL_META,
   VOICE_ENGINE_META,
   voiceGender,
 } from "../types";
 import { resolveTtsVoice } from "../lib/remoteTts";
+import { useVoiceBiometrics } from "../hooks/useVoiceBiometrics";
 
 interface SettingsPanelProps {
   isOpen: boolean;
@@ -42,6 +44,10 @@ interface SettingsPanelProps {
   onBargeInChange: (v: boolean) => void;
   persona: PersonaId;
   onPersonaChange: (p: PersonaId) => void;
+  vertical: VerticalId;
+  onVerticalChange: (v: VerticalId) => void;
+  personaId: string;
+  onOpenPersonaBuilder: () => void;
   customPrompt: string;
   onCustomPromptChange: (v: string) => void;
   pttKey: PttKey;
@@ -52,6 +58,8 @@ interface SettingsPanelProps {
   onCustomAvatarUrlChange: (url: string) => void;
   customGender: AvatarGender;
   onCustomGenderChange: (gender: AvatarGender) => void;
+  /** Per-browser device id — used to key the voice biometrics enrollment (Feature 13). */
+  deviceId: string;
 }
 
 const COLOR_FIELDS: { key: keyof AvatarAppearance; label: string }[] = [
@@ -115,6 +123,10 @@ export function SettingsPanel({
   onBargeInChange,
   persona,
   onPersonaChange,
+  vertical,
+  onVerticalChange,
+  personaId,
+  onOpenPersonaBuilder,
   customPrompt,
   onCustomPromptChange,
   pttKey,
@@ -125,6 +137,7 @@ export function SettingsPanel({
   onCustomAvatarUrlChange,
   customGender,
   onCustomGenderChange,
+  deviceId,
 }: SettingsPanelProps) {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [previewing, setPreviewing] = useState(false);
@@ -271,6 +284,37 @@ export function SettingsPanel({
                 </option>
               ))}
             </select>
+          </GlassCard>
+
+          {/* Card 1b: Vertical — industry-specific behavior layered on top of persona */}
+          <GlassCard title="Vertical mode">
+            <select
+              value={vertical}
+              onChange={(e) => onVerticalChange(e.target.value as VerticalId)}
+              className="w-full rounded-xl border border-ink/[0.08] bg-ink/[0.04] px-3 py-2 text-sm text-ink outline-none transition-colors focus:border-ink/[0.16]"
+            >
+              {(Object.keys(VERTICAL_META) as VerticalId[]).map((id) => (
+                <option key={id} value={id} style={{ background: "rgb(var(--aera-void-2))", color: "rgb(var(--aera-ink))" }}>
+                  {VERTICAL_META[id].label} {"\u2014"} {VERTICAL_META[id].hint}
+                </option>
+              ))}
+            </select>
+          </GlassCard>
+
+          {/* Card 1c: No-code Persona Builder — custom personas layered in place of the built-ins */}
+          <GlassCard title="Custom persona">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs text-ink-faint">
+                {personaId ? `Using custom persona (${personaId})` : "Using built-in persona above"}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenPersonaBuilder}
+                className="shrink-0 rounded-lg border border-ink/[0.1] px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-ink/[0.06]"
+              >
+                {personaId ? "Edit" : "Build one"}
+              </button>
+            </div>
           </GlassCard>
 
           {/* Card 2: Avatar */}
@@ -630,9 +674,104 @@ export function SettingsPanel({
               <PillToggle checked={reducedMotion} onToggle={onReducedMotionChange} />
             </div>
           </GlassCard>
+
+          <GlassCard title="Voice biometrics">
+            <VoiceBiometricsSection deviceId={deviceId} isOpen={isOpen} />
+          </GlassCard>
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * Feature 13 UI: lets the person enroll a short voice sample and later
+ * verify against it. Strictly a soft similarity signal for personalization/
+ * continuity — see server/voiceBiometrics.js — never used to gate access.
+ */
+function VoiceBiometricsSection({ deviceId, isOpen }: { deviceId: string; isOpen: boolean }) {
+  const bio = useVoiceBiometrics(deviceId);
+  const [status, setStatus] = useState<{ enrolled: boolean } | null>(null);
+  const [lastResult, setLastResult] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void bio.status().then((s) => setStatus(s));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, deviceId]);
+
+  const handleEnroll = async () => {
+    setLastResult(null);
+    const res = await bio.enroll();
+    if (res) {
+      setLastResult(`Enrolled (sample ${res.sampleCount}).`);
+      setStatus({ enrolled: true });
+    }
+  };
+
+  const handleVerify = async () => {
+    setLastResult(null);
+    const res = await bio.verify();
+    if (res) {
+      setLastResult(
+        res.enrolled
+          ? `Similarity ${(res.similarity ?? 0).toFixed(2)} — ${res.match ? "matches" : "doesn't match"} your enrolled voice.`
+          : "No voiceprint enrolled yet."
+      );
+    }
+  };
+
+  const handleForget = async () => {
+    setLastResult(null);
+    const ok = await bio.remove();
+    if (ok) {
+      setStatus({ enrolled: false });
+      setLastResult("Voiceprint deleted.");
+    }
+  };
+
+  return (
+    <div className="space-y-2.5">
+      <p className="text-xs text-ink-dim">
+        A soft, on-device speaker-similarity signal — not secure authentication. A ~2s mic
+        sample is reduced to a spectral fingerprint stored per-device.
+      </p>
+      <div className="flex items-center justify-between rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-3 py-2">
+        <span className="text-sm text-ink-dim">Status</span>
+        <span className="text-xs text-ink">
+          {status === null ? "Checking..." : status.enrolled ? "Enrolled" : "Not enrolled"}
+        </span>
+      </div>
+      <div className="grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          onClick={() => void handleEnroll()}
+          disabled={bio.capturing || bio.busy}
+          className="rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-2 py-1.5 text-xs text-ink-dim transition-colors hover:bg-ink/[0.06] hover:text-ink disabled:opacity-40"
+        >
+          {bio.capturing ? "Listening..." : "Enroll"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleVerify()}
+          disabled={bio.capturing || bio.busy || !status?.enrolled}
+          className="rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-2 py-1.5 text-xs text-ink-dim transition-colors hover:bg-ink/[0.06] hover:text-ink disabled:opacity-40"
+        >
+          {bio.capturing ? "Listening..." : "Verify"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleForget()}
+          disabled={bio.busy || !status?.enrolled}
+          className="rounded-xl border border-ink/[0.08] bg-ink/[0.03] px-2 py-1.5 text-xs text-ink-dim transition-colors hover:bg-ink/[0.06] hover:text-ink disabled:opacity-40"
+        >
+          Forget
+        </button>
+      </div>
+      {(lastResult || bio.error) && (
+        <p className={`text-xs ${bio.error ? "text-red-400" : "text-ink-dim"}`}>{bio.error ?? lastResult}</p>
+      )}
+    </div>
   );
 }
 

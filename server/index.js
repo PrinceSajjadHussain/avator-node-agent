@@ -6,11 +6,19 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import dotenv from "dotenv";
 
-import { resolveTextModel, getWorkingModel, chatStream, resolveVisionModel, getWorkingVisionModel } from "./gemini.js";
+import { resolveTextModel, getWorkingModel, chatStream, chatStreamWithTools, resolveVisionModel, getWorkingVisionModel } from "./gemini.js";
 import { handleTts, handleKokoroTts } from "./tts.js";
 import { startSidecar, stopSidecar, isHealthy as kokoroHealthy, getLastError as kokoroError } from "./kokoro.js";
 import { loadMemory, renderMemoryBlock, summarizeAndMergeMemory, shouldSummarize, resetTurnCounter, clearMemory } from "./memory.js";
 import { addDocument, listDocuments, removeDocument, clearKnowledge, retrieveContext, renderKnowledgeBlock } from "./knowledge.js";
+import { logTurn, getSummary, pruneOldAnalytics } from "./analytics.js";
+import { moderateText, screenTurn } from "./moderation.js";
+import { getPolicy, setPolicy, enforceRetention } from "./retention.js";
+import { listCustomPlugins, saveCustomPlugin, deleteCustomPlugin, patchCustomPlugin, validatePluginSpec } from "./plugins.js";
+import { listVerticals, getVertical, getVerticalDetail, verticalSystemPromptAddition, applyComplianceFooter } from "./verticals.js";
+import { listCustomPersonas, getCustomPersona, saveCustomPersona, deleteCustomPersona, validatePersonaSpec, compilePersonaPrompt } from "./personas.js";
+import { listTenants, getTenant, getTenantByEmbedKey, getTenantByAdminToken, saveTenant, patchTenant, deleteTenant, rotateTenantAdminToken, validateTenantSpec, publicBranding } from "./tenants.js";
+import { enrollVoiceprint, verifyVoiceprint, hasVoiceprint, deleteVoiceprint, validateFeatureVector, VOICE_FEATURE_DIMS, DEFAULT_VOICE_MATCH_THRESHOLD } from "./voiceBiometrics.js";
 
 dotenv.config();
 
@@ -93,6 +101,39 @@ function getSession(id) {
   return sessions.get(id);
 }
 
+// ─── Trust & safety ────────────────────────────────────────────────────────
+// Categories severe enough to refuse outright without ever reaching the
+// model. Everything else moderateText() flags (self_harm, violence) is
+// still sent to the model — whose own persona/safety training handles the
+// actual reply — but gets logged/flagged for the admin dashboard so a human
+// can review or escalate.
+const HARD_BLOCK_CATEGORIES = new Set(["csam", "hate"]);
+const SAFE_REFUSAL_TEXT = "I can't help with that.";
+
+// ─── Data retention sweep ──────────────────────────────────────────────────
+const MEMORY_DIR = path.join(__dirname, "data", "memory");
+const KNOWLEDGE_DIR = path.join(__dirname, "data", "knowledge");
+const RETENTION_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000; // every 6 hours
+
+function runRetentionSweep() {
+  try {
+    const result = enforceRetention({
+      memoryDir: MEMORY_DIR,
+      knowledgeDir: KNOWLEDGE_DIR,
+      clearMemory,
+      clearKnowledge,
+    });
+    if (result.memoryCleared.length || result.knowledgeCleared.length) {
+      console.log(
+        `[retention] Cleared expired data — memory: ${result.memoryCleared.length}, knowledge: ${result.knowledgeCleared.length}`
+      );
+    }
+  } catch (err) {
+    console.error("[retention] sweep failed:", err.message || err);
+  }
+}
+
+
 app.get("/api/status", (req, res) => {
   res.json({
     ready: Boolean(getWorkingModel()),
@@ -145,6 +186,116 @@ app.delete("/api/memory/:deviceId", (req, res) => {
   res.json({ ok: true });
 });
 
+// ─── Data retention policy ────────────────────────────────────────────────
+// Per-device configurable retention: "delete memory/knowledge after N days",
+// or 0 to opt out of retention entirely (data is cleared on next sweep).
+// `storeAudio` is a forward-looking flag for when audio capture is
+// persisted anywhere — currently this app doesn't store raw audio, so it's
+// a no-op placeholder honoring the client-facing setting.
+app.get("/api/retention/:deviceId", (req, res) => {
+  res.json(getPolicy(req.params.deviceId));
+});
+
+app.put("/api/retention/:deviceId", (req, res) => {
+  const { memoryDays, knowledgeDays, storeAudio } = req.body || {};
+  const policy = setPolicy(req.params.deviceId, { memoryDays, knowledgeDays, storeAudio });
+  if (!policy) return res.status(400).json({ error: "Invalid deviceId." });
+  res.json(policy);
+});
+
+
+// ─── Plugin / Tool-calling registry ──────────────────────────────────────
+// Built-in tools (time, calc, unit-convert, fetch-url) are always available.
+// Custom plugins are persisted per-server and callable by any session.
+
+app.get("/api/plugins", (_req, res) => {
+  res.json(listCustomPlugins());
+});
+
+app.post("/api/plugins", (req, res) => {
+  const spec = req.body;
+  const errors = validatePluginSpec(spec);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  const saved = saveCustomPlugin({ ...spec, enabled: spec.enabled !== false });
+  res.status(201).json(saved);
+});
+
+app.patch("/api/plugins/:name", (req, res) => {
+  const { enabled } = req.body || {};
+  if (typeof enabled !== "boolean") return res.status(400).json({ error: "enabled (boolean) is required" });
+  const updated = patchCustomPlugin(req.params.name, { enabled });
+  if (!updated) return res.status(404).json({ error: "Plugin not found" });
+  res.json(updated);
+});
+
+app.delete("/api/plugins/:name", (req, res) => {
+  const deleted = deleteCustomPlugin(req.params.name);
+  if (!deleted) return res.status(404).json({ error: "Plugin not found" });
+  res.json({ deleted: true });
+});
+
+// ─── Vertical modes (Feature 10) ─────────────────────────────────────────
+// Selecting a vertical is per-chat-request (see /api/chat, /ws/chat) — these
+// routes are read-only discovery/setup endpoints for the admin UI.
+
+app.get("/api/verticals", (_req, res) => {
+  res.json(listVerticals());
+});
+
+/** Full detail for one vertical, including its plugin templates, for a
+ *  "set up this vertical" admin flow (view prompt rules, one-click-copy
+ *  plugin templates into POST /api/plugins after filling in credentials). */
+app.get("/api/verticals/:id", (req, res) => {
+  const detail = getVerticalDetail(req.params.id);
+  if (!detail) return res.status(404).json({ error: "Unknown vertical" });
+  res.json(detail);
+});
+
+// ─── No-code persona builder (Feature 11) ────────────────────────────────
+// A custom persona is built from a structured form (name/role/tone/rules/
+// boundaries) rather than hand-written system-prompt text, then compiled
+// server-side into the same kind of prompt string the built-in PERSONAS
+// use. Selected in chat via `personaId` (see /api/chat, /ws/chat), which
+// takes priority over the built-in `persona` id when present.
+
+app.get("/api/personas", (_req, res) => {
+  res.json(listCustomPersonas());
+});
+
+app.get("/api/personas/:id", (req, res) => {
+  const p = getCustomPersona(req.params.id);
+  if (!p) return res.status(404).json({ error: "Persona not found" });
+  res.json(p);
+});
+
+/** Compiles a persona spec to its system prompt WITHOUT saving — lets the
+ *  builder UI show a live preview as the user fills in the form. */
+app.post("/api/personas/preview", (req, res) => {
+  const errors = validatePersonaSpec(req.body);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  res.json({ systemPrompt: compilePersonaPrompt({ ...req.body, id: req.body.id || "preview" }) });
+});
+
+app.post("/api/personas", (req, res) => {
+  const errors = validatePersonaSpec(req.body);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  res.status(201).json(saveCustomPersona(req.body));
+});
+
+app.patch("/api/personas/:id", (req, res) => {
+  const existing = getCustomPersona(req.params.id);
+  if (!existing) return res.status(404).json({ error: "Persona not found" });
+  const merged = { ...existing, ...req.body, id: existing.id };
+  const errors = validatePersonaSpec(merged);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  res.json(saveCustomPersona(merged));
+});
+
+app.delete("/api/personas/:id", (req, res) => {
+  if (!deleteCustomPersona(req.params.id)) return res.status(404).json({ error: "Persona not found" });
+  res.json({ deleted: true });
+});
+
 // ─── Knowledge base (RAG grounding) ──────────────────────────────────────
 // Docs are keyed by deviceId (same scoping as long-term memory), so an
 // uploaded knowledge base persists across sessions/reloads for that browser.
@@ -184,9 +335,14 @@ app.delete("/api/knowledge/:deviceId", (req, res) => {
 });
 
 app.post("/api/chat", async (req, res) => {
-  const { sessionId, message, persona, customPrompt, image, deviceId } = req.body || {};
+  const { sessionId, message, persona, personaId, customPrompt, image, deviceId, vertical, embedKey } = req.body || {};
   if (!sessionId || !message) return res.status(400).json({ error: "sessionId and message are required" });
   if (!getWorkingModel()) return res.status(503).json({ error: "No text model is available." });
+
+  // Multi-tenant tagging (Feature 12): purely additive — resolves to null
+  // for every existing single-tenant deployment with no registered tenants.
+  const tenant = embedKey ? getTenantByEmbedKey(embedKey) : null;
+  const tenantId = tenant ? tenant.id : undefined;
 
   let imageDataUrl = null;
   if (image) {
@@ -201,10 +357,33 @@ app.post("/api/chat", async (req, res) => {
 
   const session = getSession(sessionId);
   const memoryFacts = loadMemory(deviceId);
+
+  const inputModeration = moderateText(message);
+  if (inputModeration.flagged && [...inputModeration.categories].some((c) => HARD_BLOCK_CATEGORIES.has(c))) {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+    res.write(`data: ${JSON.stringify({ done: true, text: SAFE_REFUSAL_TEXT, mood: "neutral", suggestions: [], sources: [] })}\n\n`);
+    res.end();
+    logTurn({
+      sessionId, deviceId, channel: "sse", responseTimeMs: 0, grounded: false, error: false,
+      messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
+      tenantId,
+    });
+    return;
+  }
+
   const knowledgeContext = deviceId ? await retrieveContext(deviceId, message, API_KEY) : null;
-  const systemPrompt = ((typeof customPrompt === "string" && customPrompt.trim())
-    ? customPrompt.trim()
-    : (PERSONAS[persona] ?? PERSONAS.companion)) + renderMemoryBlock(memoryFacts) + renderKnowledgeBlock(knowledgeContext);
+  const customPersona = personaId ? getCustomPersona(personaId) : null;
+  const basePersonaPrompt = customPersona
+    ? compilePersonaPrompt(customPersona)
+    : ((typeof customPrompt === "string" && customPrompt.trim())
+        ? customPrompt.trim()
+        : (PERSONAS[persona] ?? PERSONAS.companion));
+  const systemPrompt = basePersonaPrompt
+    + verticalSystemPromptAddition(vertical)
+    + renderMemoryBlock(memoryFacts) + renderKnowledgeBlock(knowledgeContext);
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -212,23 +391,47 @@ app.post("/api/chat", async (req, res) => {
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
 
+  const startedAt = Date.now();
   try {
-    const { text, mood, suggestions } = await chatStream({
+    const customPlugins = listCustomPlugins();
+    const result = await chatStreamWithTools({
       apiKey: API_KEY,
       systemPrompt,
       history: session.history.slice(-16),
       userMessage: message,
       image: imageDataUrl,
+      customPlugins,
       onChunk: (partial) => {
         res.write(`data: ${JSON.stringify({ text: partial })}\n\n`);
       },
     });
+    const { mood, suggestions, toolCalls = [] } = result;
+    // Applied AFTER generation so a compliance disclaimer (e.g. healthcare's
+    // "not medical advice") is always present — not dependent on the model
+    // having included it. Not streamed word-by-word; it's a fixed suffix.
+    const text = applyComplianceFooter(vertical, result.text);
 
     session.history.push({ role: "user", text: message });
     session.history.push({ role: "model", text });
 
-    res.write(`data: ${JSON.stringify({ done: true, text, mood, suggestions, sources: knowledgeContext?.sources || [] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, text, mood, suggestions, sources: knowledgeContext?.sources || [], toolCalls })}\n\n`);
     res.end();
+
+    const screened = screenTurn({ userText: message, modelText: text });
+    logTurn({
+      sessionId,
+      deviceId,
+      channel: "sse",
+      responseTimeMs: Date.now() - startedAt,
+      grounded: !!(knowledgeContext?.sources?.length),
+      error: false,
+      messageLength: message.length,
+      flagged: screened.flagged,
+      flaggedCategories: screened.flaggedCategories,
+      piiFound: screened.piiFound,
+      vertical: getVertical(vertical).id,
+      tenantId,
+    });
 
     // Periodic long-term memory update — fire-and-forget so it never
     // delays or can fail the response already sent above.
@@ -243,20 +446,138 @@ app.post("/api/chat", async (req, res) => {
   } catch (err) {
     res.write(`data: ${JSON.stringify({ error: err.message || "Unknown error during model call." })}\n\n`);
     res.end();
+    logTurn({
+      sessionId,
+      deviceId,
+      channel: "sse",
+      responseTimeMs: Date.now() - startedAt,
+      grounded: false,
+      error: true,
+      messageLength: message.length,
+      tenantId,
+    });
   }
 });
 
 // ─── Embeddable widget (public/embed.js + /widget route) ─────────────────
 // Lightweight key gate: set AERA_EMBED_KEYS (comma-separated) to restrict
-// which data-aera-key values the loader accepts. Left unset, any key works
-// — fine for a single-tenant deploy; the multi-tenant/billing version of
-// this check belongs to the enterprise features on the roadmap.
+// which data-aera-key values the loader accepts when no tenant registry is
+// in use. If the key matches a registered tenant (see tenants.js), that
+// tenant's branding is returned too so a white-labeled embed can style
+// itself (logo, colors, brand name) purely from its embed key — no extra
+// config needed on the client side.
 const ALLOWED_EMBED_KEYS = (process.env.AERA_EMBED_KEYS || "")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
 app.get("/api/embed/validate/:key", (req, res) => {
+  const tenant = getTenantByEmbedKey(req.params.key);
+  if (tenant) {
+    return res.json({ valid: tenant.enabled !== false, tenant: publicBranding(tenant) });
+  }
   const valid = ALLOWED_EMBED_KEYS.length === 0 || ALLOWED_EMBED_KEYS.includes(req.params.key);
-  res.json({ valid });
+  res.json({ valid, tenant: null });
+});
+
+// ─── Multi-tenant / white-label management (Feature 12) ──────────────────
+// Gated by AERA_SUPERADMIN_TOKEN — separate from any single tenant's own
+// AERA_ADMIN_TOKEN below, since creating/deleting tenants is an operator-
+// level action, not something any one client should be able to do.
+const SUPERADMIN_TOKEN = process.env.AERA_SUPERADMIN_TOKEN || "";
+function requireSuperadmin(req, res) {
+  const token = req.query.token || req.headers["x-superadmin-token"];
+  if (SUPERADMIN_TOKEN && token !== SUPERADMIN_TOKEN) {
+    res.status(401).json({ error: "Invalid or missing superadmin token." });
+    return false;
+  }
+  return true;
+}
+
+app.get("/api/tenants", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  // adminToken is intentionally omitted from the list view — fetch one
+  // tenant at a time (still superadmin-gated) if you need to hand it out.
+  res.json(listTenants().map(({ adminToken, ...rest }) => rest));
+});
+
+app.get("/api/tenants/:id", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  const tenant = getTenant(req.params.id);
+  if (!tenant) return res.status(404).json({ error: "Tenant not found" });
+  res.json(tenant);
+});
+
+app.post("/api/tenants", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  const errors = validateTenantSpec(req.body);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  res.status(201).json(saveTenant(req.body));
+});
+
+app.patch("/api/tenants/:id", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  const updated = patchTenant(req.params.id, req.body);
+  if (!updated) return res.status(404).json({ error: "Tenant not found" });
+  res.json(updated);
+});
+
+app.post("/api/tenants/:id/rotate-token", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  const updated = rotateTenantAdminToken(req.params.id);
+  if (!updated) return res.status(404).json({ error: "Tenant not found" });
+  res.json(updated);
+});
+
+app.delete("/api/tenants/:id", (req, res) => {
+  if (!requireSuperadmin(req, res)) return;
+  if (!deleteTenant(req.params.id)) return res.status(404).json({ error: "Tenant not found" });
+  res.json({ deleted: true });
+});
+
+// ─── Voice biometrics (Feature 13) ────────────────────────────────────────
+// See voiceBiometrics.js for the important caveat: this is a soft
+// speaker-similarity signal for personalization/continuity, NOT a security
+// control. Never gate access to sensitive data/actions on `match` alone.
+app.post("/api/voice/enroll/:deviceId", (req, res) => {
+  const { deviceId } = req.params;
+  const { vector } = req.body || {};
+  const errors = validateFeatureVector(vector);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  res.json(enrollVoiceprint(deviceId, vector));
+});
+
+app.post("/api/voice/verify/:deviceId", (req, res) => {
+  const { deviceId } = req.params;
+  const { vector, threshold } = req.body || {};
+  const errors = validateFeatureVector(vector);
+  if (errors.length) return res.status(400).json({ error: errors.join("; ") });
+  const t = typeof threshold === "number" && threshold > 0 && threshold <= 1 ? threshold : DEFAULT_VOICE_MATCH_THRESHOLD;
+  res.json(verifyVoiceprint(deviceId, vector, t));
+});
+
+app.get("/api/voice/status/:deviceId", (req, res) => {
+  res.json({ enrolled: hasVoiceprint(req.params.deviceId), dims: VOICE_FEATURE_DIMS });
+});
+
+app.delete("/api/voice/:deviceId", (req, res) => {
+  res.json({ deleted: deleteVoiceprint(req.params.deviceId) });
+});
+
+// ─── Admin analytics dashboard ─────────────────────────────────────────────
+// Gated by AERA_ADMIN_TOKEN (same open-by-default-in-dev pattern as the
+// embed key), so this stays a private endpoint once the client sets one.
+// A registered tenant's own adminToken also works here and scopes the
+// summary to that tenant's turns only — so each white-labeled client can
+// see their own analytics without a shared global token.
+const ADMIN_TOKEN = process.env.AERA_ADMIN_TOKEN || "";
+
+app.get("/api/admin/analytics", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token." });
+  }
+  const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 14));
+  res.json(getSummary({ days, tenantId: tenant ? tenant.id : undefined }));
 });
 
 // ─── WebSocket server for real-time chat ─────────────────────────────────────
@@ -291,7 +612,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    const { sessionId, message, persona, customPrompt, image, deviceId } = data;
+    const { sessionId, message, persona, personaId, customPrompt, image, deviceId, vertical, embedKey } = data;
     if (!sessionId || !message) {
       ws.send(JSON.stringify({ type: "error", message: "sessionId and message are required" }));
       return;
@@ -300,6 +621,8 @@ wss.on("connection", (ws) => {
       ws.send(JSON.stringify({ type: "error", message: "No text model is available." }));
       return;
     }
+    const tenant = embedKey ? getTenantByEmbedKey(embedKey) : null;
+    const tenantId = tenant ? tenant.id : undefined;
 
     let imageDataUrl = null;
     if (image) {
@@ -316,13 +639,34 @@ wss.on("connection", (ws) => {
 
     const session = getSession(sessionId);
     const memoryFacts = loadMemory(deviceId);
-    const knowledgeContext = deviceId ? await retrieveContext(deviceId, message, API_KEY) : null;
-    const systemPrompt = ((typeof customPrompt === "string" && customPrompt.trim())
-      ? customPrompt.trim()
-      : (PERSONAS[persona] ?? PERSONAS.companion)) + renderMemoryBlock(memoryFacts) + renderKnowledgeBlock(knowledgeContext);
 
+    const inputModeration = moderateText(message);
+    if (inputModeration.flagged && [...inputModeration.categories].some((c) => HARD_BLOCK_CATEGORIES.has(c))) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "done", text: SAFE_REFUSAL_TEXT, mood: "neutral", suggestions: [], sources: [] }));
+      }
+      logTurn({
+        sessionId, deviceId, channel: "ws", responseTimeMs: 0, grounded: false, error: false,
+        messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
+        tenantId,
+      });
+      return;
+    }
+
+    const knowledgeContext = deviceId ? await retrieveContext(deviceId, message, API_KEY) : null;
+    const wsCustomPersona = personaId ? getCustomPersona(personaId) : null;
+    const wsBasePersonaPrompt = wsCustomPersona
+      ? compilePersonaPrompt(wsCustomPersona)
+      : ((typeof customPrompt === "string" && customPrompt.trim())
+          ? customPrompt.trim()
+          : (PERSONAS[persona] ?? PERSONAS.companion));
+    const systemPrompt = wsBasePersonaPrompt
+      + verticalSystemPromptAddition(vertical)
+      + renderMemoryBlock(memoryFacts) + renderKnowledgeBlock(knowledgeContext);
+
+    const wsStartedAt = Date.now();
     try {
-      const { text, mood, suggestions } = await chatStream({
+      const wsResult = await chatStream({
         apiKey: API_KEY,
         systemPrompt,
         history: session.history.slice(-16),
@@ -334,6 +678,8 @@ wss.on("connection", (ws) => {
           }
         },
       });
+      const { mood, suggestions } = wsResult;
+      const text = applyComplianceFooter(vertical, wsResult.text);
 
       session.history.push({ role: "user", text: message });
       session.history.push({ role: "model", text });
@@ -341,6 +687,22 @@ wss.on("connection", (ws) => {
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: "done", text, mood, suggestions, sources: knowledgeContext?.sources || [] }));
       }
+
+      const screened = screenTurn({ userText: message, modelText: text });
+      logTurn({
+        sessionId,
+        deviceId,
+        channel: "ws",
+        responseTimeMs: Date.now() - wsStartedAt,
+        grounded: !!(knowledgeContext?.sources?.length),
+        error: false,
+        messageLength: message.length,
+        flagged: screened.flagged,
+        flaggedCategories: screened.flaggedCategories,
+        piiFound: screened.piiFound,
+        vertical: getVertical(vertical).id,
+        tenantId,
+      });
 
       if (deviceId && shouldSummarize(sessionId)) {
         void summarizeAndMergeMemory({
@@ -354,6 +716,16 @@ wss.on("connection", (ws) => {
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: "error", message: err.message || "Unknown error during model call." }));
       }
+      logTurn({
+        sessionId,
+        deviceId,
+        channel: "ws",
+        responseTimeMs: Date.now() - wsStartedAt,
+        grounded: false,
+        error: true,
+        messageLength: message.length,
+        tenantId,
+      });
     }
   });
 });
@@ -414,6 +786,9 @@ async function start() {
     console.log(`[Hologram] Listening on http://localhost:${PORT}`);
     console.log("[Hologram] Resolving models and starting Kokoro in the background...");
     resolveBackgroundServices();
+    pruneOldAnalytics();
+    runRetentionSweep();
+    setInterval(runRetentionSweep, RETENTION_SWEEP_INTERVAL_MS);
   });
 }
 

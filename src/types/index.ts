@@ -37,10 +37,45 @@ export const PERSONA_META: Record<PersonaId, { label: string; hint: string }> = 
   "urdu-teacher": { label: "Urdu teacher", hint: "Teaches Urdu conversationally." },
 };
 
+/** Industry vertical mode; layered on top of PersonaId on the server (see server/verticals.js). */
+export type VerticalId = "none" | "support" | "healthcare" | "retail" | "education" | "hr";
+
+export const VERTICAL_META: Record<VerticalId, { label: string; hint: string }> = {
+  none: { label: "General", hint: "No industry-specific behavior." },
+  support: { label: "Customer Support", hint: "Help-desk scope, clean escalation." },
+  healthcare: { label: "Healthcare", hint: "Patient intake/education, forced disclaimer." },
+  retail: { label: "Retail", hint: "Shopping assistant, catalog-grounded." },
+  education: { label: "Education", hint: "Tutoring — guides instead of just answering." },
+  hr: { label: "HR / Internal", hint: "Employee policy Q&A, escalates sensitive cases." },
+};
+
+export interface ToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  result: unknown;
+}
+
+/** A persona built via the no-code Persona Builder (see server/personas.js). */
+export interface CustomPersona {
+  id: string;
+  name: string;
+  role: string;
+  tone: string;
+  rules: string[];
+  boundaries: string[];
+  openingLine: string;
+  vertical: VerticalId | string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const TONE_PRESETS = ["warm", "professional", "playful", "direct", "gentle", "energetic", "calm", "witty"] as const;
+
 export interface ChatTurn {
   role: "user" | "agent";
   text: string;
   ts: number;
+  toolCalls?: ToolCall[];
 }
 
 /** One entry on the voice-activity timeline: who spoke (or typed) and when. */

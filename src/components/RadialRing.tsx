@@ -70,9 +70,12 @@ export function RadialRing({ isOpen, expandedSegment, onSegmentClick, onClose, d
 
   const activeSeg = expandedSegment ?? hovered;
 
-  // Push ring upward when dock is open
+  // Push ring upward when dock is open, and fade/shrink it out of the way
+  // entirely once the dock covers most of the screen so it never sits on
+  // top of the transcript text.
   const dockOffset = dockProgress > 0.15 ? dockProgress * 420 : 0;
   const bottomPos = Math.max(60, 12 * 16 - dockOffset); // 12% in px minus dock offset
+  const hiddenByDock = dockProgress > 0.55;
 
   // Orbiting light
   const orbitAngle = tick * 360;
@@ -98,8 +101,9 @@ export function RadialRing({ isOpen, expandedSegment, onSegmentClick, onClose, d
       className="pointer-events-none fixed left-1/2 z-[95]"
       style={{
         bottom: bottomPos,
-        transform: `translateX(-50%) scale(${isOpen ? 1 : 0.5})`,
-        opacity: isOpen ? 1 : 0,
+        transform: `translateX(-50%) scale(${isOpen && !hiddenByDock ? 1 : 0.5})`,
+        opacity: isOpen && !hiddenByDock ? 1 : 0,
+        pointerEvents: hiddenByDock ? "none" : undefined,
         transition: "opacity 0.35s cubic-bezier(.16,1,.3,1), transform 0.45s cubic-bezier(.34,1.56,.64,1), bottom 0.5s cubic-bezier(.16,1,.3,1)",
       }}
     >

@@ -64,10 +64,33 @@ let probeFailedAt = 0;
  * One cheap synth round-trip to learn whether /api/tts is reachable.
  * Failed probes are cached for a short window so a server restart mid-page
  * doesn't lock the app out of neural voices for the whole session.
+ *
+ * BUGFIX: the original check order was `if (!force && probeCache !== null)
+ * return probeCache;` BEFORE the 15s-retry check — since `false !== null`,
+ * that first line returned the cached `false` unconditionally on every
+ * call once a single probe failed, making the 15s retry window below it
+ * dead code. In practice this meant: if the very first probe happened to
+ * run before the Kokoro sidecar had finished starting up (a real race on
+ * page load — see server/index.js resolveBackgroundServices, which starts
+ * the sidecar in the background after the server starts listening), the
+ * app fell back to browser Web Speech for the ENTIRE session and never
+ * retried — matching the "selecting Kokoro still speaks in browser TTS"
+ * symptom exactly, since no engine choice matters once useRemoteTts() is
+ * permanently false. Fixed by checking the true-cache and the failed-cache
+ * TTL separately, so a failed probe actually gets retried after 15s.
  */
 export async function probeTts(force = false): Promise<boolean> {
-  if (!force && probeCache !== null) return probeCache;
-  if (!force && Date.now() - probeFailedAt < 15000) return probeCache === true;
+  if (!force) {
+    if (probeCache === true) {
+      console.log("[aera:tts] probeTts: using cached SUCCESS");
+      return true;
+    }
+    if (probeCache === false && Date.now() - probeFailedAt < 15000) {
+      console.log(`[aera:tts] probeTts: using cached FAILURE (retry in ${Math.max(0, 15000 - (Date.now() - probeFailedAt))}ms)`);
+      return false;
+    }
+  }
+  console.log(`[aera:tts] probeTts: probing /api/tts now (force=${force})...`);
   try {
     const res = await fetch("/api/tts", {
       method: "POST",
@@ -80,14 +103,21 @@ export async function probeTts(force = false): Promise<boolean> {
       }),
     });
     if (!res.ok) {
+      console.warn(`[aera:tts] probeTts: /api/tts responded ${res.status} — treating as unavailable`);
       probeCache = false;
       probeFailedAt = Date.now();
       return false;
     }
     const data = (await res.json()) as { audioContent?: string };
     probeCache = Boolean(data.audioContent && data.audioContent.length > 0);
-    if (!probeCache) probeFailedAt = Date.now();
-  } catch {
+    if (!probeCache) {
+      console.warn("[aera:tts] probeTts: /api/tts returned no audioContent — treating as unavailable");
+      probeFailedAt = Date.now();
+    } else {
+      console.log("[aera:tts] probeTts: SUCCESS — remote neural TTS is available");
+    }
+  } catch (err) {
+    console.warn("[aera:tts] probeTts: fetch threw", err);
     probeCache = false;
     probeFailedAt = Date.now();
   }

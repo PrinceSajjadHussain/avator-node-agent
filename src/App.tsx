@@ -4,6 +4,7 @@ import PresenceCanvas from "./components/PresenceCanvas";
 import { BottomDock } from "./components/BottomDock";
 import { RadialRing } from "./components/RadialRing";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { PersonaBuilderPanel } from "./components/PersonaBuilderPanel";
 import { KnowledgePanel } from "./components/KnowledgePanel";
 import { SessionTrace } from "./components/SessionTrace";
 import { Toast } from "./components/Toast";
@@ -13,6 +14,7 @@ import { NotificationStack, type Notification } from "./components/NotificationS
 import { useSpeechRecognition } from "./hooks/useSpeechRecognition";
 import { useChat } from "./hooks/useChat";
 import { useAudioLevel } from "./hooks/useAudioLevel";
+import { useScreenShare } from "./hooks/useScreenShare";
 import { useAudioExport } from "./hooks/useAudioExport";
 import { useCommandPalette } from "./hooks/useCommandPalette";
 import { detectMood } from "./lib/mood";
@@ -29,6 +31,7 @@ import type {
   SpeechStreamHandle,
   SttLang,
   TimelineEntry,
+  VerticalId,
   VoiceEngine,
 } from "./types";
 import {
@@ -79,6 +82,8 @@ interface PersistedSettings {
   bargeIn: boolean;
   persona: PersonaId;
   customPrompt: string;
+  personaId: string;
+  vertical: VerticalId;
   pttKey: PttKey;
   avatarId: string;
   customAvatarUrl: string;
@@ -86,6 +91,7 @@ interface PersistedSettings {
 }
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+const VERTICAL_IDS: string[] = ["none", "support", "healthcare", "retail", "education", "hr"];
 
 function loadSettings(): PersistedSettings {
   try {
@@ -107,6 +113,8 @@ function loadSettings(): PersistedSettings {
         bargeIn: raw.bargeIn !== false,
         persona: raw.persona === "tutor" || raw.persona === "interviewer" || raw.persona === "urdu-teacher" ? raw.persona : "companion",
         customPrompt: typeof raw.customPrompt === "string" ? raw.customPrompt : "",
+        personaId: typeof raw.personaId === "string" ? raw.personaId : "",
+        vertical: VERTICAL_IDS.includes(raw.vertical) ? (raw.vertical as VerticalId) : "none",
         pttKey: (PTT_KEYS as readonly string[]).includes(raw.pttKey) ? (raw.pttKey as PttKey) : "Space",
         avatarId: isCustomAvatarId(raw.avatarId) || raw.avatarId in AVATAR_PRESET_BY_ID ? raw.avatarId : "denim-boy",
         customAvatarUrl: typeof raw.customAvatarUrl === "string" ? raw.customAvatarUrl : "",
@@ -128,6 +136,8 @@ function loadSettings(): PersistedSettings {
     bargeIn: false,
     persona: "companion",
     customPrompt: "",
+    personaId: "",
+    vertical: "none",
     pttKey: "Space",
     avatarId: "denim-boy",
     customAvatarUrl: "",
@@ -217,6 +227,7 @@ export default function App() {
   const [radialOpen, setRadialOpen] = useState(false);
   const [expandedSegment, setExpandedSegment] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isPersonaBuilderOpen, setIsPersonaBuilderOpen] = useState(false);
   const [isKnowledgeOpen, setIsKnowledgeOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -420,6 +431,9 @@ export default function App() {
     [addTimeline, chat, sttLang]
   );
 
+  // ---- screen-share co-browsing ----
+  const screenShare = useScreenShare();
+
   // ---- handle user message ----
   const handleUserMessage = useCallback(
     async (message: string, image?: string | null) => {
@@ -428,7 +442,13 @@ export default function App() {
         return;
       }
 
-      if (!image && FILE_REF_RE.test(message)) {
+      // Screen-share co-browsing (Feature 14): if the user is sharing their
+      // screen and didn't attach an explicit image, send the most recent
+      // captured frame along automatically — same as if they'd just
+      // screenshotted and attached it themselves.
+      const effectiveImage = image ?? (screenShare.isSharing ? screenShare.captureFrame() : null);
+
+      if (!effectiveImage && FILE_REF_RE.test(message)) {
         await speakReply(FILES_NOTE);
         setWidgetState((prev) => (prev.kind === "speaking" ? { kind: "idle" } : prev));
         return;
@@ -468,7 +488,9 @@ export default function App() {
       const result = await chat.sendMessage(effectiveMessage, {
         persona: settingsRef.current.persona,
         customPrompt: settingsRef.current.customPrompt || undefined,
-        image: image ?? undefined,
+        personaId: settingsRef.current.personaId || undefined,
+        vertical: settingsRef.current.vertical,
+        image: effectiveImage ?? undefined,
         onPartial: (full, delta) => {
           if (!startedSpeaking) {
             startedSpeaking = true;
@@ -547,7 +569,7 @@ export default function App() {
         scheduleAutoListenRef.current?.(900);
       }
     },
-    [addTimeline, chat, patchTimelineText, showToast, speakReply, sttLang]
+    [addTimeline, chat, patchTimelineText, screenShare, showToast, speakReply, sttLang]
   );
 
   // ---- speech recognition ----
@@ -1064,6 +1086,34 @@ export default function App() {
             <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />
           </svg>
         </button>
+        {/* Screen-share co-browsing toggle */}
+        <button
+          type="button"
+          onClick={() => {
+            if (screenShare.isSharing) {
+              screenShare.stop();
+              showToast("Screen sharing stopped");
+            } else {
+              void screenShare.start().then((ok) => {
+                if (ok) showToast("Screen sharing started — I can see what you share now");
+                else if (screenShare.error) showToast(screenShare.error);
+              });
+            }
+          }}
+          aria-label={screenShare.isSharing ? "Stop screen sharing" : "Share your screen"}
+          title={screenShare.isSharing ? "Stop screen sharing" : "Share your screen"}
+          className={`grid h-8 w-8 place-items-center rounded-xl transition-all duration-150 ${
+            screenShare.isSharing
+              ? "bg-emerald-500/20 text-emerald-400"
+              : "text-ink-faint hover:bg-ink/[0.06] hover:text-ink"
+          }`}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <rect x="2" y="4" width="20" height="13" rx="2" />
+            <path d="M8 21h8M12 17v4" />
+            {screenShare.isSharing && <circle cx="19" cy="7" r="2.2" fill="currentColor" stroke="none" />}
+          </svg>
+        </button>
         {/* Mute toggle */}
         <button
           type="button"
@@ -1178,6 +1228,10 @@ export default function App() {
         onBargeInChange={(bargeIn) => setSettings((s) => ({ ...s, bargeIn }))}
         persona={settings.persona}
         onPersonaChange={(persona) => setSettings((s) => ({ ...s, persona }))}
+        vertical={settings.vertical}
+        onVerticalChange={(vertical) => setSettings((s) => ({ ...s, vertical }))}
+        personaId={settings.personaId}
+        onOpenPersonaBuilder={() => setIsPersonaBuilderOpen(true)}
         customPrompt={settings.customPrompt}
         onCustomPromptChange={(customPrompt) => setSettings((s) => ({ ...s, customPrompt }))}
         pttKey={settings.pttKey}
@@ -1188,6 +1242,15 @@ export default function App() {
         onCustomAvatarUrlChange={(customAvatarUrl) => setSettings((s) => ({ ...s, customAvatarUrl }))}
         customGender={settings.customGender}
         onCustomGenderChange={(customGender) => setSettings((s) => ({ ...s, customGender }))}
+        deviceId={chat.deviceId}
+      />
+
+      {/* Persona Builder — no-code custom persona creation, opened from Settings */}
+      <PersonaBuilderPanel
+        isOpen={isPersonaBuilderOpen}
+        onClose={() => setIsPersonaBuilderOpen(false)}
+        selectedPersonaId={settings.personaId}
+        onSelectPersona={(personaId) => setSettings((s) => ({ ...s, personaId }))}
       />
 
       {/* Knowledge base panel — upload/paste docs to ground answers (RAG) */}

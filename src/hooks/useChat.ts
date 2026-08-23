@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChatTurn, Emotion, PersonaId } from "../types";
+import type { ChatTurn, Emotion, PersonaId, VerticalId } from "../types";
 
 const HISTORY_KEY = "aera_chat_history_v1";
 const DEVICE_ID_KEY = "aera_device_id_v1";
@@ -21,10 +21,21 @@ function getOrCreateDeviceId(): string {
   }
 }
 
-/** Matches the trailing "[mood: ...]" tag the model appends per the system prompt. */
-const MOOD_TAG_RE = /\n?\[mood:\s*(?:neutral|happy|sad|angry|surprised|thinking)\]\s*$/i;
-/** Matches "[suggest: ...]" lines (must never be spoken aloud). */
-const SUGGEST_LINE_RE = /^\s*\[suggest:[^\]]+\]\s*$/gm;
+/** Matches the "[mood: ...]" tag the model appends per the system prompt.
+ *  Not anchored to end-of-line/string — the model doesn't always put it on
+ *  a fresh line, and an anchored regex silently fails to strip it then. */
+const MOOD_TAG_RE = /\s*\[mood:\s*(?:neutral|happy|sad|angry|surprised|thinking)\]/gi;
+/** Matches "[suggest: ...]" tags (must never be shown or spoken aloud).
+ *  Also not anchored to its own line — see MOOD_TAG_RE. */
+const SUGGEST_LINE_RE = /\s*\[suggest:[^\]]*\]/gi;
+/** Safety net for MALFORMED tags — the model occasionally emits
+ *  "[suggest: ..." or "[mood: ..." without ever closing the "]" (more
+ *  common in non-English replies), sometimes several chained in a row.
+ *  The regexes above require a closing "]" to match, so a dangling tag
+ *  like that would otherwise sail straight through. Tags are only ever
+ *  meant to be trailing content, so once any tag marker starts — closed
+ *  or not — everything after it is tag noise and gets cut. */
+const DANGLING_TAG_RE = /\s*\[(?:mood|suggest)\s*:[\s\S]*$/i;
 
 /** Matches model-error text that must never survive in history (e.g. "Cannot read image.png"). */
 const MODEL_ERROR_TEXT_RE =
@@ -67,8 +78,16 @@ export interface SendMessageOptions {
   persona?: PersonaId;
   /** Custom system prompt — overrides the built-in persona if provided. */
   customPrompt?: string;
+  /** Id of a custom persona built via the Persona Builder — takes priority over `persona`/`customPrompt` when set. */
+  personaId?: string;
+  /** Industry vertical mode layered on top of persona (see server/verticals.js). */
+  vertical?: VerticalId;
   /** Optional image as a data URL — routed to a vision-capable model. */
   image?: string;
+  /** Embed key identifying the white-label tenant this message belongs to
+   *  (see server/tenants.js) — lets the server tag analytics/sessions with
+   *  tenantId. Omit for the non-embedded app. */
+  embedKey?: string;
   /** Called as text streams in: (fullTextSoFar, deltaSinceLastCall). */
   onPartial?: (fullText: string, delta: string) => void;
 }
@@ -84,9 +103,27 @@ export interface UseChatResult {
   sendMessage: (message: string, opts?: SendMessageOptions) => Promise<ChatApiResult>;
 }
 
-/** Strips mood tags and suggest lines so they're never spoken aloud. */
+/** Strips mood tags and suggest tags, wherever in the text they land, so
+ *  they're never shown or spoken aloud. Safe to call on complete text. */
 function cleanReplyTags(text: string): string {
-  return text.replace(SUGGEST_LINE_RE, "").replace(MOOD_TAG_RE, "");
+  return text.replace(SUGGEST_LINE_RE, "").replace(MOOD_TAG_RE, "").replace(DANGLING_TAG_RE, "").trimEnd();
+}
+
+/**
+ * Returns the longest prefix of `text` that is safe to display/speak while
+ * still streaming — i.e. one that can't be midway through an unfinished
+ * "[mood: ...]" / "[suggest: ...]" tag. If the text ends with an unclosed
+ * "[", everything from that "[" onward is withheld until either it closes
+ * (and gets stripped by cleanReplyTags) or more text proves it isn't a tag.
+ * Without this, a tag streamed in mid-sentence — e.g. "...weekend?
+ * [suggest: ..." — briefly renders and gets spoken as raw bracket text
+ * before the closing "]" ever arrives.
+ */
+function safeStreamingPrefix(text: string): string {
+  const openIdx = text.lastIndexOf("[");
+  if (openIdx === -1) return text;
+  const closedAfter = text.indexOf("]", openIdx) !== -1;
+  return closedAfter ? text : text.slice(0, openIdx);
 }
 
 function buildWsUrl(): string {
@@ -199,8 +236,11 @@ export function useChat(): UseChatResult {
             message,
             persona: opts.persona ?? "companion",
             customPrompt: opts.customPrompt || undefined,
+            personaId: opts.personaId || undefined,
+            vertical: opts.vertical && opts.vertical !== "none" ? opts.vertical : undefined,
             image: opts.image ?? undefined,
             deviceId: deviceIdRef.current,
+            embedKey: opts.embedKey || undefined,
           }),
         });
         if (!res.ok) {
@@ -228,7 +268,7 @@ export function useChat(): UseChatResult {
               if (!line.startsWith("data:")) continue;
               const payload = line.slice(5).trim();
               if (!payload) continue;
-              let data: { text?: string; done?: boolean; mood?: Emotion; suggestions?: string[]; error?: string };
+              let data: { text?: string; done?: boolean; mood?: Emotion; suggestions?: string[]; error?: string; toolCalls?: import("../types").ToolCall[] };
               try {
                 data = JSON.parse(payload);
               } catch {
@@ -238,14 +278,21 @@ export function useChat(): UseChatResult {
               if (data.done) {
                 mood = data.mood;
                 suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+                if (Array.isArray(data.toolCalls) && data.toolCalls.length > 0) {
+                  (opts as { _toolCalls?: import("../types").ToolCall[] })._toolCalls = data.toolCalls;
+                }
+                // Final text is complete, so clean it outright (no need to
+                // hold back a possibly-unclosed tag) and let this be the
+                // source of truth — including shrinking `full` if some raw
+                // tag text had leaked into it during streaming.
                 const cleanFull = cleanReplyTags(data.text ?? full);
-                if (cleanFull.length > full.length) {
-                  const delta = cleanFull.slice(full.length);
+                if (cleanFull !== full) {
+                  const delta = cleanFull.startsWith(full) ? cleanFull.slice(full.length) : cleanFull;
                   full = cleanFull;
                   opts.onPartial?.(full, delta);
                 }
               } else if (data.text) {
-                const cleanPartial = cleanReplyTags(data.text);
+                const cleanPartial = cleanReplyTags(safeStreamingPrefix(data.text));
                 if (cleanPartial.length > full.length) {
                   const delta = cleanPartial.slice(full.length);
                   full = cleanPartial;
@@ -288,7 +335,7 @@ export function useChat(): UseChatResult {
           }
 
           if (data.type === "chunk" && data.text) {
-            const cleanPartial = cleanReplyTags(data.text);
+            const cleanPartial = cleanReplyTags(safeStreamingPrefix(data.text));
             if (cleanPartial.length > full.length) {
               const delta = cleanPartial.slice(full.length);
               full = cleanPartial;
@@ -297,9 +344,12 @@ export function useChat(): UseChatResult {
           } else if (data.type === "done") {
             mood = data.mood;
             suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+            // Final text is complete — clean it outright and treat it as
+            // the source of truth, correcting `full` either way (growing
+            // or shrinking) rather than only ever extending it.
             const cleanFull = cleanReplyTags(data.text ?? full);
-            if (cleanFull.length > full.length) {
-              const delta = cleanFull.slice(full.length);
+            if (cleanFull !== full) {
+              const delta = cleanFull.startsWith(full) ? cleanFull.slice(full.length) : cleanFull;
               full = cleanFull;
               opts.onPartial?.(full, delta);
             }
@@ -326,8 +376,11 @@ export function useChat(): UseChatResult {
             message,
             persona: opts.persona ?? "companion",
             customPrompt: opts.customPrompt || undefined,
+            personaId: opts.personaId || undefined,
+            vertical: opts.vertical && opts.vertical !== "none" ? opts.vertical : undefined,
             image: opts.image ?? undefined,
             deviceId: deviceIdRef.current,
+            embedKey: opts.embedKey || undefined,
           })
         );
 

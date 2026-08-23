@@ -374,22 +374,35 @@ export async function createRealAvatar(
   let remoteTtsAvailable = false;
   try {
     remoteTtsAvailable = await probeTts();
-  } catch {
+  } catch (err) {
+    console.warn("[aera:voice] initial probeTts() threw:", err);
     remoteTtsAvailable = false;
   }
+  console.log(`[aera:voice] avatar init: initial remoteTtsAvailable=${remoteTtsAvailable}`);
 
   const canSpeakText = typeof head.speakText === "function";
+  console.log(`[aera:voice] avatar init: canSpeakText (head.speakText exists)=${canSpeakText}`);
 
   function useRemoteTts(): boolean {
-    if (!canSpeakText || getPrefs().neuralVoice === false) return false;
+    if (!canSpeakText) {
+      console.log("[aera:voice] useRemoteTts: FALSE (head.speakText is not a function — TalkingHead lib didn't expose it)");
+      return false;
+    }
+    if (getPrefs().neuralVoice === false) {
+      console.log("[aera:voice] useRemoteTts: FALSE (neuralVoice preference is off — using browser Web Speech)");
+      return false;
+    }
     // The probe may have failed during a server restart — re-probe lazily
     // (throttled inside remoteTts.ts) so neural voices kick in as soon as
     // the backend is back, without a page reload.
     if (!remoteTtsAvailable) {
+      console.log("[aera:voice] useRemoteTts: remoteTtsAvailable=false, triggering a re-probe in the background...");
       void probeTts().then((ok) => {
+        console.log(`[aera:voice] re-probe result: ${ok ? "now AVAILABLE" : "still unavailable"}`);
         if (ok) remoteTtsAvailable = true;
       });
     }
+    console.log(`[aera:voice] useRemoteTts: ${remoteTtsAvailable} (engine preference: ${getPrefs().voiceEngine ?? "(unset, defaults to auto)"})`);
     return remoteTtsAvailable;
   }
 
@@ -445,6 +458,7 @@ export async function createRealAvatar(
     // utterance — otherwise the server always falls back to its own default
     // ("auto" → try Kokoro first) and the Settings toggle has no effect.
     const engine = prefs.voiceEngine && prefs.voiceEngine !== "browser" ? prefs.voiceEngine : "auto";
+    console.log(`[aera:voice] remoteSpeechOptions: routing to engine="${engine}" (prefs.voiceEngine="${prefs.voiceEngine}") via /api/tts?engine=${engine}`);
     try {
       (head as unknown as { ttsEndpoint?: string }).ttsEndpoint = `/api/tts?engine=${engine}`;
     } catch {
@@ -765,6 +779,7 @@ export async function createRealAvatar(
     // ---- remote (server neural voices): TalkingHead fetches audio per
     // sentence and lip-syncs from word-aligned timepoints ----
     if (useRemoteTts()) {
+      console.log("[aera:voice] startStream: using REMOTE neural TTS path");
       let pendingText = "";
       let flushTimer: number | undefined;
       let speechStarted = false;
@@ -845,7 +860,12 @@ export async function createRealAvatar(
         append: (text) => {
           if (settled || !text) return;
           if (!pendingText) firstChunkAt = Date.now();
-          pendingText += (pendingText ? " " : "") + text;
+          // Deltas are raw slices of the model's streamed text and already
+          // contain whatever whitespace belongs between them — concatenate
+          // directly. Inserting an extra space here used to fracture words
+          // across chunk boundaries ("He" + "llo" -> "He llo"), which is
+          // what made the voice sound like it was reading word by word.
+          pendingText += text;
           scheduleFlush();
         },
         done,
@@ -868,12 +888,24 @@ export async function createRealAvatar(
     }
 
     // ---- Web Speech streaming: one utterance at a time (pump) so Chrome
-    // never drops chunks enqueued while the previous one is starting ----
+    // never drops chunks enqueued while the previous one is starting.
+    //
+    // Sentence-aware batching: text is grouped into whole sentences before
+    // hitting TTS (same approach as the remote-voice branch above) so the
+    // voice keeps a natural rhythm. Without this, every append() — which
+    // can be as small as a single streamed token/character — fired pump()
+    // immediately, so the browser spoke one tiny utterance per chunk and
+    // sounded like it was reading character by character.
+    console.log("[aera:voice] startStream: falling back to LOCAL browser Web Speech (see [aera:voice] useRemoteTts log above for why)");
     let bufferedText = "";
     let utterBusy = false;
     let pending = 0;
+    let flushTimer: number | undefined;
+    let firstChunkAt = 0;
 
-    function pump() {
+    const LOCAL_SENTENCE_END_RE = /[.!?…]["')\]]?\s*$/;
+
+    function speakNow() {
       if (utterBusy || settled || !bufferedText) return;
       const text = bufferedText;
       bufferedText = "";
@@ -897,6 +929,10 @@ export async function createRealAvatar(
         utterBusy = false;
         pending -= 1;
         if (pending <= 0 && bufferedText) {
+          // More text arrived while this utterance was playing — apply the
+          // same batching check rather than speaking whatever's buffered
+          // immediately, so a mid-sentence fragment doesn't become its own
+          // tiny utterance either.
           window.setTimeout(pump, 0);
         } else if (pending <= 0) {
           finishAll();
@@ -917,10 +953,35 @@ export async function createRealAvatar(
       window.speechSynthesis.speak(utter);
     }
 
+    // Decides whether bufferedText is "ready" (ends a sentence, has grown
+    // large, or has been waiting long enough) and either speaks it now or
+    // reschedules the check — mirrors scheduleFlush() in the remote branch.
+    function pump() {
+      if (utterBusy || settled || !bufferedText) return;
+      const sentenceDone = LOCAL_SENTENCE_END_RE.test(bufferedText);
+      const sizeCapped = bufferedText.length >= 300;
+      const timeCapped = firstChunkAt > 0 && Date.now() - firstChunkAt >= 4000;
+      if (sentenceDone || sizeCapped || timeCapped) {
+        window.clearTimeout(flushTimer);
+        flushTimer = undefined;
+        speakNow();
+        return;
+      }
+      if (flushTimer !== undefined) return;
+      flushTimer = window.setTimeout(() => {
+        flushTimer = undefined;
+        pump();
+      }, 250);
+    }
+
     const stream: SpeechStreamHandle = {
       append: (text) => {
         if (settled || !text) return;
-        bufferedText += (bufferedText ? " " : "") + text;
+        if (!bufferedText) firstChunkAt = Date.now();
+        // See the matching comment in the remote-TTS append() above — deltas
+        // already carry their own spacing, so concatenate directly instead
+        // of forcing a space between every chunk.
+        bufferedText += text;
         pump();
       },
       done,
@@ -928,6 +989,7 @@ export async function createRealAvatar(
         if (settled) return;
         settled = true;
         if (activeStream === stream) activeStream = null;
+        window.clearTimeout(flushTimer);
         bufferedText = "";
         window.speechSynthesis.cancel();
         window.clearInterval(mouthTimer);
@@ -969,6 +1031,7 @@ export async function createRealAvatar(
 
       // ---- remote neural voice: TalkingHead plays the audio and lip-syncs ----
       if (useRemoteTts()) {
+        console.log("[aera:voice] speak(): using REMOTE neural TTS path");
         setEmotion(mood, moodIntensity);
         // speakText fetches audio asynchronously; until the audio actually
         // starts playing the head looks "quiet", so without this guard
@@ -1002,6 +1065,7 @@ export async function createRealAvatar(
         return;
       }
 
+      console.log("[aera:voice] speak(): falling back to LOCAL browser Web Speech (see [aera:voice] useRemoteTts log above for why)");
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = opts.rate ?? prefs.rate ?? 1.02;
       utter.pitch = 1.0;
