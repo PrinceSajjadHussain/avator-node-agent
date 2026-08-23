@@ -83,9 +83,11 @@ Drop Aera into any website as a chat bubble/panel widget.
 Aggregate usage analytics — turns, sessions, error rate, grounded-reply
 rate, flagged-message rate, response time, breakdown by vertical/day.
 Visit `/admin`. Gate it in production by setting `AERA_ADMIN_TOKEN` and
-passing `?token=...`.
+passing `?token=...`. A second tab, **Leads**, configures and browses
+the lead-capture webhook (Feature 19) — no curl required, same admin
+token as Analytics.
 - Backend: `server/analytics.js`, route at `/api/admin/analytics`
-- Frontend: `src/AdminDashboard.tsx`
+- Frontend: `src/AdminDashboard.tsx` (Analytics + Leads tabs)
 
 ### 4. Trust & safety (moderation)
 Every inbound message is screened before it reaches the model; every
@@ -197,6 +199,61 @@ screenshotted and attached it) so the avatar can see what you're
 looking at.
 - Toggle from the toolbar screen-share icon
 - Frontend: `src/hooks/useScreenShare.ts`, wired into `src/App.tsx`
+
+### 15. Production hardening — CORS, rate limiting, usage metering
+Closes the gaps between "runs on my machine" and "safe to put in front of
+real client traffic": a browser-origin allowlist (global + per-tenant), a
+per-IP+tenant rate limiter, and a lightweight usage ledger a billing
+integration (Stripe metered usage, etc.) can read from.
+- Backend: `server/security.js`; wired in as Express middleware near the
+  top of `server/index.js`
+- Configure via `AERA_ALLOWED_ORIGINS`, `AERA_RATE_LIMIT_MAX`,
+  `AERA_RATE_LIMIT_WINDOW_MS` (see `.env.example`)
+- Usage: `GET /api/admin/usage` (same admin-token gating as analytics)
+
+### 16. Tenant data isolation
+Memory, knowledge base, retention policy, and voice biometrics are now
+namespaced per-tenant (`tenantId__deviceId` on disk), so two different
+clients' embeds can never collide or read/overwrite each other's data —
+even if their browsers happen to generate the same client-side deviceId.
+Falls back to the raw deviceId with zero behavior change for
+non-tenant/local usage.
+- Backend: `scopedId()` helper in `server/index.js`, applied at every
+  memory/knowledge/retention/voice route and both chat paths (SSE + WS)
+
+### 17. API key auth for direct API access
+Optional gate on `/api/chat` and `/ws/chat` for callers that aren't going
+through a registered tenant's embed key — e.g. a server-to-server
+integration calling the API directly. Off by default (today's fully-open
+behavior); registered tenant embeds are always exempt.
+- Backend: `requireApiKey()` in `server/security.js`
+- Configure via `AERA_API_KEYS` (comma-separated) in `.env`
+- Pass a key via `X-API-Key` header or `?apiKey=` query param
+
+### 18. Health / readiness endpoints + structured error codes
+The standard liveness/readiness pair load balancers, uptime monitors, and
+orchestrators (Docker/Kubernetes/PM2) expect, plus a machine-readable
+`code` field on error responses so an integrating client can branch on it
+instead of string-matching the message.
+- `GET /api/health` — liveness: 200 whenever the process is up
+- `GET /api/ready` — readiness: 200 once a text model has resolved, 503
+  while resolving or if resolution failed
+
+### 19. Lead capture / CRM webhook
+Turns conversations into leads in a client's existing CRM (HubSpot,
+Salesforce, a Zapier/Make webhook, their own backend) — paste in a
+webhook URL, no custom integration project. Fires once a conversation
+crosses a configurable turn-count threshold, reusing the long-term-memory
+facts already extracted for that session as the lead's notes (no extra
+LLM call).
+- Backend: `server/leadCapture.js`
+- Configure: `PUT /api/leads/config` (admin-token gated) with
+  `{ webhookUrl, webhookSecret, minTurns, enabled }`, or set
+  `LEAD_WEBHOOK_URL` / `LEAD_WEBHOOK_SECRET` env vars for a single-tenant
+  global default
+- View captured leads: `GET /api/leads`
+- Or skip curl entirely — configure and browse leads from `/admin` →
+  **Leads** tab
 
 ---
 

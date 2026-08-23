@@ -14,6 +14,24 @@ function dayKey(ts = Date.now()) {
   return new Date(ts).toISOString().slice(0, 10); // YYYY-MM-DD
 }
 
+/**
+ * Best-effort region tag from the browser's Accept-Language header — e.g.
+ * "en-US,en;q=0.9" -> "US", "fr-FR,fr;q=0.8" -> "FR". No IP geolocation
+ * service involved (keeps this dependency-free and works offline), so it
+ * reflects the user's locale setting rather than their physical location,
+ * but it's enough to see which parts of the world are actually using the
+ * product once this ships beyond one dev machine.
+ */
+export function regionFromAcceptLanguage(header) {
+  if (!header || typeof header !== "string") return "unknown";
+  const first = header.split(",")[0]?.trim();
+  if (!first) return "unknown";
+  const tag = first.split(";")[0]; // strip q=0.9 weighting
+  const parts = tag.split("-");
+  if (parts.length > 1 && parts[1].length === 2) return parts[1].toUpperCase();
+  return tag.toUpperCase(); // language-only tag like "en" — no region on it
+}
+
 function filePath(day) {
   return path.join(ANALYTICS_DIR, `${day}.jsonl`);
 }
@@ -35,6 +53,7 @@ export function logTurn({
   piiFound, // string[] — PII categories redacted from this turn
   vertical, // string — vertical mode id active for this turn, e.g. "support", "healthcare"
   tenantId, // string — tenant id for this turn, when running multi-tenant (see tenants.js)
+  region, // string — best-effort locale region tag, e.g. "US", "FR" (see regionFromAcceptLanguage)
 } = {}) {
   try {
     ensureDir();
@@ -53,6 +72,7 @@ export function logTurn({
       piiFound: Array.isArray(piiFound) ? piiFound : [],
       vertical: vertical || "none",
       tenantId: tenantId || null,
+      region: region || "unknown",
     };
     fs.appendFileSync(filePath(dayKey(ts)), JSON.stringify(row) + "\n");
   } catch {
@@ -112,6 +132,8 @@ export function getSummary({ days = 14, tenantId } = {}) {
   let responseTimeCount = 0;
   const flaggedCategoryCounts = {};
   const byVertical = {};
+  const byRegion = {};
+  const byChannel = {};
 
   for (const day of cutoff) {
     const rows = readDay(day).filter((r) => !tenantId || r.tenantId === tenantId);
@@ -148,6 +170,10 @@ export function getSummary({ days = 14, tenantId } = {}) {
       }
       const v = row.vertical || "none";
       byVertical[v] = (byVertical[v] || 0) + 1;
+      const r = row.region || "unknown";
+      byRegion[r] = (byRegion[r] || 0) + 1;
+      const c = row.channel || "unknown";
+      byChannel[c] = (byChannel[c] || 0) + 1;
     }
 
     byDay.push({
@@ -172,6 +198,8 @@ export function getSummary({ days = 14, tenantId } = {}) {
     avgResponseTimeMs: responseTimeCount ? Math.round(totalResponseTime / responseTimeCount) : null,
     byDay,
     byVertical,
+    byRegion,
+    byChannel,
   };
 }
 

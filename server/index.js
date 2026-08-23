@@ -11,7 +11,7 @@ import { handleTts, handleKokoroTts } from "./tts.js";
 import { startSidecar, stopSidecar, isHealthy as kokoroHealthy, getLastError as kokoroError } from "./kokoro.js";
 import { loadMemory, renderMemoryBlock, summarizeAndMergeMemory, shouldSummarize, resetTurnCounter, clearMemory } from "./memory.js";
 import { addDocument, listDocuments, removeDocument, clearKnowledge, retrieveContext, renderKnowledgeBlock } from "./knowledge.js";
-import { logTurn, getSummary, pruneOldAnalytics } from "./analytics.js";
+import { logTurn, getSummary, pruneOldAnalytics, regionFromAcceptLanguage } from "./analytics.js";
 import { moderateText, screenTurn } from "./moderation.js";
 import { getPolicy, setPolicy, enforceRetention } from "./retention.js";
 import { listCustomPlugins, saveCustomPlugin, deleteCustomPlugin, patchCustomPlugin, validatePluginSpec } from "./plugins.js";
@@ -19,6 +19,49 @@ import { listVerticals, getVertical, getVerticalDetail, verticalSystemPromptAddi
 import { listCustomPersonas, getCustomPersona, saveCustomPersona, deleteCustomPersona, validatePersonaSpec, compilePersonaPrompt } from "./personas.js";
 import { listTenants, getTenant, getTenantByEmbedKey, getTenantByAdminToken, saveTenant, patchTenant, deleteTenant, rotateTenantAdminToken, validateTenantSpec, publicBranding } from "./tenants.js";
 import { enrollVoiceprint, verifyVoiceprint, hasVoiceprint, deleteVoiceprint, validateFeatureVector, VOICE_FEATURE_DIMS, DEFAULT_VOICE_MATCH_THRESHOLD } from "./voiceBiometrics.js";
+import { corsMiddleware, rateLimit, recordUsage, getUsage, requireApiKey } from "./security.js";
+import { getLeadConfig, saveLeadConfig, validateLeadConfig, sendLeadWebhook, listRecentLeads } from "./leadCapture.js";
+
+// Wrap logTurn once so every existing call site (SSE + WS, all chat paths)
+// automatically feeds the usage ledger too, with zero changes at each call
+// site and no risk of missing one as new call sites get added later.
+// Second arg is optional: pass the originating req (HTTP or the WS
+// upgrade req) and it'll tag the row with a best-effort locale region —
+// this is what powers the "which parts of the world are using this"
+// breakdown on the admin dashboard once this is live for real users.
+const _logTurn = logTurn;
+function logTurnWithUsage(turn, req) {
+  try { recordUsage(turn?.tenantId, "chat_turn", 1); } catch { /* metering never blocks logging */ }
+  const region = req ? regionFromAcceptLanguage(req.headers?.["accept-language"]) : undefined;
+  return _logTurn(region ? { ...turn, region } : turn);
+}
+
+// ─── Tenant-scoped storage keys (Feature 16: data isolation) ──────────────
+// memory.js / knowledge.js / retention.js / voiceBiometrics.js all key
+// their storage purely by deviceId. Two DIFFERENT clients' embeds could
+// theoretically generate the same deviceId on the browser side (it's
+// client-generated, not server-issued), which would let one tenant read or
+// overwrite another tenant's stored memory/knowledge/voiceprint. scopedId()
+// namespaces the key by tenant when one is known, so this can't happen —
+// with zero changes needed inside those four files, since the resulting
+// string still satisfies their existing `^[a-zA-Z0-9_-]{1,128}$` id
+// validation (double underscore is in the allowed charset).
+// Falls back to the raw deviceId when there's no tenant (today's behavior,
+// unchanged) so single-tenant / non-embedded usage is 100% unaffected.
+function scopedId(tenantId, deviceId) {
+  if (!deviceId) return deviceId;
+  if (!tenantId) return deviceId;
+  const combined = `${tenantId}__${deviceId}`;
+  return combined.length <= 128 ? combined : deviceId; // fail open rather than corrupt the id
+}
+
+/** Resolves the tenant for a request that identifies itself via ?embedKey=
+ *  or an `embedKey` in the JSON body — same lookup the chat routes use. */
+function resolveRequestTenant(req) {
+  const key = req.query?.embedKey || req.body?.embedKey;
+  if (!key) return null;
+  return getTenantByEmbedKey(key);
+}
 
 dotenv.config();
 
@@ -30,6 +73,35 @@ const MODEL_CHAIN = (process.env.GEMINI_MODEL_CHAIN || "gemini-3.5-flash-lite,ge
   .split(",").map((s) => s.trim()).filter(Boolean);
 
 app.use(express.json({ limit: "1mb" }));
+
+// ─── CORS allowlist (Feature 15: production hardening) ────────────────────
+// Open ("*") by default so local dev / first-run keeps working; set
+// AERA_ALLOWED_ORIGINS before serving real client traffic. Per-tenant embed
+// domains are also honored, resolved by embed key from the request body/query.
+app.use(
+  corsMiddleware((req) => {
+    const key = req.query?.embedKey || req.body?.embedKey;
+    if (!key) return null;
+    const tenant = getTenantByEmbedKey(key);
+    return tenant?.allowedOrigins || null;
+  })
+);
+
+// ─── Rate limiting (Feature 15) ────────────────────────────────────────────
+// Generous default so normal usage never notices; tune with
+// AERA_RATE_LIMIT_MAX / AERA_RATE_LIMIT_WINDOW_MS. Keyed by IP + tenant so
+// one noisy tenant/site can't exhaust another's headroom.
+const RATE_LIMIT_MAX = Number(process.env.AERA_RATE_LIMIT_MAX || 120);
+const RATE_LIMIT_WINDOW_MS = Number(process.env.AERA_RATE_LIMIT_WINDOW_MS || 60_000);
+app.use(
+  "/api/",
+  rateLimit({
+    max: RATE_LIMIT_MAX,
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    keyFn: (req) => `${req.ip}:${req.query?.embedKey || req.body?.embedKey || "default"}`,
+  })
+);
+
 app.use(express.static(path.join(__dirname, "..", "public")));
 
 // ─── Built frontend (production) ──────────────────────────────────────────
@@ -145,6 +217,31 @@ app.get("/api/status", (req, res) => {
   });
 });
 
+// ─── Health / readiness (Feature 18: ops-readiness) ────────────────────────
+// Two distinct checks, the standard pattern load balancers, uptime
+// monitors, and orchestrators (Docker/Kubernetes/PM2, etc.) expect:
+//  • /api/health — liveness: "is the process up and able to respond at
+//    all". Always 200 as long as Express itself is serving requests; a
+//    monitor hitting this to decide whether to restart the process should
+//    NOT restart it just because Gemini/Kokoro are still warming up.
+//  • /api/ready  — readiness: "can this instance actually serve a chat
+//    request right now". 200 once a text model has resolved, 503 while
+//    still resolving or if resolution failed — the signal a load balancer
+//    or orchestrator should use to decide whether to route traffic here.
+const SERVER_STARTED_AT = Date.now();
+
+app.get("/api/health", (req, res) => {
+  res.status(200).json({ status: "ok", uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000) });
+});
+
+app.get("/api/ready", (req, res) => {
+  const ready = Boolean(getWorkingModel());
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "ready" : "not_ready",
+    reason: ready ? null : modelsResolved ? "no_model_resolved" : "models_resolving",
+  });
+});
+
 /** Neural TTS for the avatar — Google-TTS-compatible (see tts.js). */
 app.post("/api/tts", handleTts);
 
@@ -177,12 +274,14 @@ app.post("/api/session/init", (req, res) => {
  *  keyed by a client-generated deviceId (not tied to any auth system yet —
  *  see multi-user accounts on the roadmap). */
 app.get("/api/memory/:deviceId", (req, res) => {
-  const facts = loadMemory(req.params.deviceId);
+  const tenant = resolveRequestTenant(req);
+  const facts = loadMemory(scopedId(tenant?.id, req.params.deviceId));
   res.json({ facts });
 });
 
 app.delete("/api/memory/:deviceId", (req, res) => {
-  clearMemory(req.params.deviceId);
+  const tenant = resolveRequestTenant(req);
+  clearMemory(scopedId(tenant?.id, req.params.deviceId));
   res.json({ ok: true });
 });
 
@@ -193,12 +292,14 @@ app.delete("/api/memory/:deviceId", (req, res) => {
 // persisted anywhere — currently this app doesn't store raw audio, so it's
 // a no-op placeholder honoring the client-facing setting.
 app.get("/api/retention/:deviceId", (req, res) => {
-  res.json(getPolicy(req.params.deviceId));
+  const tenant = resolveRequestTenant(req);
+  res.json(getPolicy(scopedId(tenant?.id, req.params.deviceId)));
 });
 
 app.put("/api/retention/:deviceId", (req, res) => {
   const { memoryDays, knowledgeDays, storeAudio } = req.body || {};
-  const policy = setPolicy(req.params.deviceId, { memoryDays, knowledgeDays, storeAudio });
+  const tenant = resolveRequestTenant(req);
+  const policy = setPolicy(scopedId(tenant?.id, req.params.deviceId), { memoryDays, knowledgeDays, storeAudio });
   if (!policy) return res.status(400).json({ error: "Invalid deviceId." });
   res.json(policy);
 });
@@ -313,7 +414,8 @@ app.post("/api/knowledge/:deviceId", async (req, res) => {
     return res.status(400).json({ error: "Document is too large — please split it up (max ~400KB of text)." });
   }
   try {
-    const doc = await addDocument(deviceId, source, text, API_KEY);
+    const tenant = resolveRequestTenant(req);
+    const doc = await addDocument(scopedId(tenant?.id, deviceId), source, text, API_KEY);
     res.json({ ok: true, document: doc });
   } catch (err) {
     res.status(400).json({ error: err.message || "Failed to add document." });
@@ -321,20 +423,35 @@ app.post("/api/knowledge/:deviceId", async (req, res) => {
 });
 
 app.get("/api/knowledge/:deviceId", (req, res) => {
-  res.json({ documents: listDocuments(req.params.deviceId) });
+  const tenant = resolveRequestTenant(req);
+  res.json({ documents: listDocuments(scopedId(tenant?.id, req.params.deviceId)) });
 });
 
 app.delete("/api/knowledge/:deviceId/:docId", (req, res) => {
-  const removed = removeDocument(req.params.deviceId, req.params.docId);
+  const tenant = resolveRequestTenant(req);
+  const removed = removeDocument(scopedId(tenant?.id, req.params.deviceId), req.params.docId);
   res.json({ ok: removed });
 });
 
 app.delete("/api/knowledge/:deviceId", (req, res) => {
-  clearKnowledge(req.params.deviceId);
+  const tenant = resolveRequestTenant(req);
+  clearKnowledge(scopedId(tenant?.id, req.params.deviceId));
   res.json({ ok: true });
 });
 
-app.post("/api/chat", async (req, res) => {
+// ─── API key auth (Feature 17) ─────────────────────────────────────────────
+// No-op unless AERA_API_KEYS is set. Exempts callers that already present a
+// valid embed key (the embed widget's own auth), so registered tenant
+// embeds never need a separate API key — this only closes the gap for
+// direct/server-to-server callers hitting the API with no embed context.
+const apiKeyGate = requireApiKey({
+  isExemptFn: (req) => {
+    const key = req.query?.embedKey || req.body?.embedKey;
+    return Boolean(key && getTenantByEmbedKey(key));
+  },
+});
+
+app.post("/api/chat", apiKeyGate, async (req, res) => {
   const { sessionId, message, persona, personaId, customPrompt, image, deviceId, vertical, embedKey } = req.body || {};
   if (!sessionId || !message) return res.status(400).json({ error: "sessionId and message are required" });
   if (!getWorkingModel()) return res.status(503).json({ error: "No text model is available." });
@@ -343,6 +460,7 @@ app.post("/api/chat", async (req, res) => {
   // for every existing single-tenant deployment with no registered tenants.
   const tenant = embedKey ? getTenantByEmbedKey(embedKey) : null;
   const tenantId = tenant ? tenant.id : undefined;
+  const scopedDeviceId = scopedId(tenantId, deviceId);
 
   let imageDataUrl = null;
   if (image) {
@@ -356,7 +474,7 @@ app.post("/api/chat", async (req, res) => {
   }
 
   const session = getSession(sessionId);
-  const memoryFacts = loadMemory(deviceId);
+  const memoryFacts = loadMemory(scopedDeviceId);
 
   const inputModeration = moderateText(message);
   if (inputModeration.flagged && [...inputModeration.categories].some((c) => HARD_BLOCK_CATEGORIES.has(c))) {
@@ -366,15 +484,15 @@ app.post("/api/chat", async (req, res) => {
     res.flushHeaders();
     res.write(`data: ${JSON.stringify({ done: true, text: SAFE_REFUSAL_TEXT, mood: "neutral", suggestions: [], sources: [] })}\n\n`);
     res.end();
-    logTurn({
+    logTurnWithUsage({
       sessionId, deviceId, channel: "sse", responseTimeMs: 0, grounded: false, error: false,
       messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
       tenantId,
-    });
+    }, req);
     return;
   }
 
-  const knowledgeContext = deviceId ? await retrieveContext(deviceId, message, API_KEY) : null;
+  const knowledgeContext = deviceId ? await retrieveContext(scopedDeviceId, message, API_KEY) : null;
   const customPersona = personaId ? getCustomPersona(personaId) : null;
   const basePersonaPrompt = customPersona
     ? compilePersonaPrompt(customPersona)
@@ -418,7 +536,7 @@ app.post("/api/chat", async (req, res) => {
     res.end();
 
     const screened = screenTurn({ userText: message, modelText: text });
-    logTurn({
+    logTurnWithUsage({
       sessionId,
       deviceId,
       channel: "sse",
@@ -431,22 +549,32 @@ app.post("/api/chat", async (req, res) => {
       piiFound: screened.piiFound,
       vertical: getVertical(vertical).id,
       tenantId,
-    });
+    }, req);
 
     // Periodic long-term memory update — fire-and-forget so it never
     // delays or can fail the response already sent above.
     if (deviceId && shouldSummarize(sessionId)) {
       void summarizeAndMergeMemory({
         apiKey: API_KEY,
-        deviceId,
+        deviceId: scopedDeviceId,
         existingFacts: memoryFacts,
         recentTurns: session.history.slice(-16),
       });
     }
+
+    // Lead capture webhook (Feature 19) — fire-and-forget, never awaited on
+    // the response path. Uses the session's turn count as the simple
+    // "this looks like a real conversation" signal (see leadCapture.js for
+    // why this is a threshold rather than a model classification).
+    void sendLeadWebhook({
+      tenantId, sessionId, deviceId, vertical: getVertical(vertical).id,
+      persona: personaId || persona, turnCount: session.history.length, facts: memoryFacts,
+      lastMessage: message,
+    });
   } catch (err) {
     res.write(`data: ${JSON.stringify({ error: err.message || "Unknown error during model call." })}\n\n`);
     res.end();
-    logTurn({
+    logTurnWithUsage({
       sessionId,
       deviceId,
       channel: "sse",
@@ -455,7 +583,7 @@ app.post("/api/chat", async (req, res) => {
       error: true,
       messageLength: message.length,
       tenantId,
-    });
+    }, req);
   }
 });
 
@@ -542,7 +670,8 @@ app.post("/api/voice/enroll/:deviceId", (req, res) => {
   const { vector } = req.body || {};
   const errors = validateFeatureVector(vector);
   if (errors.length) return res.status(400).json({ error: errors.join("; ") });
-  res.json(enrollVoiceprint(deviceId, vector));
+  const tenant = resolveRequestTenant(req);
+  res.json(enrollVoiceprint(scopedId(tenant?.id, deviceId), vector));
 });
 
 app.post("/api/voice/verify/:deviceId", (req, res) => {
@@ -551,15 +680,18 @@ app.post("/api/voice/verify/:deviceId", (req, res) => {
   const errors = validateFeatureVector(vector);
   if (errors.length) return res.status(400).json({ error: errors.join("; ") });
   const t = typeof threshold === "number" && threshold > 0 && threshold <= 1 ? threshold : DEFAULT_VOICE_MATCH_THRESHOLD;
-  res.json(verifyVoiceprint(deviceId, vector, t));
+  const tenant = resolveRequestTenant(req);
+  res.json(verifyVoiceprint(scopedId(tenant?.id, deviceId), vector, t));
 });
 
 app.get("/api/voice/status/:deviceId", (req, res) => {
-  res.json({ enrolled: hasVoiceprint(req.params.deviceId), dims: VOICE_FEATURE_DIMS });
+  const tenant = resolveRequestTenant(req);
+  res.json({ enrolled: hasVoiceprint(scopedId(tenant?.id, req.params.deviceId)), dims: VOICE_FEATURE_DIMS });
 });
 
 app.delete("/api/voice/:deviceId", (req, res) => {
-  res.json({ deleted: deleteVoiceprint(req.params.deviceId) });
+  const tenant = resolveRequestTenant(req);
+  res.json({ deleted: deleteVoiceprint(scopedId(tenant?.id, req.params.deviceId)) });
 });
 
 // ─── Admin analytics dashboard ─────────────────────────────────────────────
@@ -580,6 +712,60 @@ app.get("/api/admin/analytics", (req, res) => {
   res.json(getSummary({ days, tenantId: tenant ? tenant.id : undefined }));
 });
 
+// ─── Usage / billing metering (Feature 15) ─────────────────────────────────
+// The minimal ledger a metered-billing integration (Stripe usage records,
+// invoicing, plan-limit enforcement) reads from: "how much did this tenant
+// use this month". Same admin-token gating as analytics above.
+app.get("/api/admin/usage", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token." });
+  }
+  const tenantId = tenant ? tenant.id : req.query.tenantId;
+  res.json(getUsage(tenantId, req.query.month));
+});
+
+// ─── Lead capture / CRM webhook (Feature 19) ───────────────────────────────
+// Same admin-token gating as analytics/usage above — configuring or
+// viewing captured leads is an operator-level action, not something an
+// anonymous chat client should be able to read or change.
+app.get("/api/leads/config", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const tenantId = tenant ? tenant.id : req.query.tenantId;
+  const config = getLeadConfig(tenantId);
+  // Never echo the webhook secret back to the client — write-only field.
+  res.json({ ...config, webhookSecret: config.webhookSecret ? "••••••••" : "" });
+});
+
+app.put("/api/leads/config", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const errors = validateLeadConfig(req.body || {});
+  if (errors.length) return res.status(400).json({ error: errors.join("; "), code: "invalid_lead_config" });
+  const tenantId = tenant ? tenant.id : req.body?.tenantId;
+  const saved = saveLeadConfig(tenantId, req.body || {});
+  res.json({ ...saved, webhookSecret: saved.webhookSecret ? "••••••••" : "" });
+});
+
+app.get("/api/leads", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const tenantId = tenant ? tenant.id : req.query.tenantId;
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+  res.json({ leads: listRecentLeads(tenantId, limit) });
+});
+
 // ─── WebSocket server for real-time chat ─────────────────────────────────────
 
 const server = http.createServer(app);
@@ -588,16 +774,31 @@ const wss = new WebSocketServer({ noServer: true });
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
-  if (url.pathname === "/ws/chat") {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req);
-    });
-  } else {
+  if (url.pathname !== "/ws/chat") {
     socket.destroy();
+    return;
   }
+  // Same API-key gate as /api/chat (Feature 17), applied at the handshake
+  // so an unauthorized caller never gets an open socket. No-op unless
+  // AERA_API_KEYS is configured; embed-key callers are exempt (see apiKeyGate).
+  const embedKeyParam = url.searchParams.get("embedKey");
+  const isEmbedExempt = Boolean(embedKeyParam && getTenantByEmbedKey(embedKeyParam));
+  const configuredKeys = (process.env.AERA_API_KEYS || "").trim();
+  if (configuredKeys && !isEmbedExempt) {
+    const provided = url.searchParams.get("apiKey") || req.headers["x-api-key"];
+    const validKeys = new Set(configuredKeys.split(",").map((s) => s.trim()).filter(Boolean));
+    if (!provided || !validKeys.has(provided)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit("connection", ws, req);
+  });
 });
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, wsUpgradeReq) => {
   ws.on("message", async (raw) => {
     let data;
     try {
@@ -623,6 +824,7 @@ wss.on("connection", (ws) => {
     }
     const tenant = embedKey ? getTenantByEmbedKey(embedKey) : null;
     const tenantId = tenant ? tenant.id : undefined;
+    const scopedDeviceId = scopedId(tenantId, deviceId);
 
     let imageDataUrl = null;
     if (image) {
@@ -638,22 +840,22 @@ wss.on("connection", (ws) => {
     }
 
     const session = getSession(sessionId);
-    const memoryFacts = loadMemory(deviceId);
+    const memoryFacts = loadMemory(scopedDeviceId);
 
     const inputModeration = moderateText(message);
     if (inputModeration.flagged && [...inputModeration.categories].some((c) => HARD_BLOCK_CATEGORIES.has(c))) {
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: "done", text: SAFE_REFUSAL_TEXT, mood: "neutral", suggestions: [], sources: [] }));
       }
-      logTurn({
+      logTurnWithUsage({
         sessionId, deviceId, channel: "ws", responseTimeMs: 0, grounded: false, error: false,
         messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
         tenantId,
-      });
+      }, wsUpgradeReq);
       return;
     }
 
-    const knowledgeContext = deviceId ? await retrieveContext(deviceId, message, API_KEY) : null;
+    const knowledgeContext = deviceId ? await retrieveContext(scopedDeviceId, message, API_KEY) : null;
     const wsCustomPersona = personaId ? getCustomPersona(personaId) : null;
     const wsBasePersonaPrompt = wsCustomPersona
       ? compilePersonaPrompt(wsCustomPersona)
@@ -689,7 +891,7 @@ wss.on("connection", (ws) => {
       }
 
       const screened = screenTurn({ userText: message, modelText: text });
-      logTurn({
+      logTurnWithUsage({
         sessionId,
         deviceId,
         channel: "ws",
@@ -702,21 +904,27 @@ wss.on("connection", (ws) => {
         piiFound: screened.piiFound,
         vertical: getVertical(vertical).id,
         tenantId,
-      });
+      }, wsUpgradeReq);
 
       if (deviceId && shouldSummarize(sessionId)) {
         void summarizeAndMergeMemory({
           apiKey: API_KEY,
-          deviceId,
+          deviceId: scopedDeviceId,
           existingFacts: memoryFacts,
           recentTurns: session.history.slice(-16),
         });
       }
+
+      void sendLeadWebhook({
+        tenantId, sessionId, deviceId, vertical: getVertical(vertical).id,
+        persona: personaId || persona, turnCount: session.history.length, facts: memoryFacts,
+        lastMessage: message,
+      });
     } catch (err) {
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: "error", message: err.message || "Unknown error during model call." }));
       }
-      logTurn({
+      logTurnWithUsage({
         sessionId,
         deviceId,
         channel: "ws",
@@ -725,7 +933,7 @@ wss.on("connection", (ws) => {
         error: true,
         messageLength: message.length,
         tenantId,
-      });
+      }, wsUpgradeReq);
     }
   });
 });
@@ -741,15 +949,39 @@ let modelsResolved = false;
  * (getting a clean 503 if a model isn't ready yet) instead of
  * ECONNREFUSED because nothing was listening at all.
  */
+// Retries text-model resolution with backoff instead of giving up after one
+// failed pass — a transient network/DNS blip at boot (see Kokoro/TTS
+// ENOTFOUND errors in the same window) used to leave getWorkingModel() stuck
+// at null forever, 503ing /api/chat until someone manually restarted.
+async function resolveTextModelWithRetry(apiKey, chain, { attempts = 5, baseDelayMs = 2000 } = {}) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await resolveTextModel(apiKey, chain);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts) {
+        const delay = baseDelayMs * 2 ** (i - 1);
+        console.error(`[Hologram] Text model resolution attempt ${i}/${attempts} failed, retrying in ${delay}ms...`);
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function resolveBackgroundServices() {
   console.log(`[Hologram] Resolving a text model from chain: ${MODEL_CHAIN.join(", ")}`);
   try {
-    const { modelId, log } = await resolveTextModel(API_KEY, MODEL_CHAIN);
+    const { modelId, log } = await resolveTextModelWithRetry(API_KEY, MODEL_CHAIN);
     console.log(`[Hologram] Resolved model: ${modelId}`);
     log.forEach((e) => console.log(`  - ${e.modelId}: ${e.ok ? "OK" : "skip"} (${e.note})`));
   } catch (err) {
-    console.error(`[Hologram] ERROR resolving text model: ${err.message}`);
+    console.error(`[Hologram] ERROR resolving text model after retries: ${err.message}`);
     console.error("[Hologram] /api/chat and /ws/chat will return 503 until a model resolves.");
+    // Keep trying quietly in the background so it self-heals once the
+    // network/API comes back, instead of staying dead until a restart.
+    scheduleTextModelRecovery();
   }
 
   try {
@@ -774,6 +1006,24 @@ async function resolveBackgroundServices() {
     console.error(`[Kokoro] ERROR starting sidecar: ${err.message || err}`);
     console.error("[Kokoro] TTS via Kokoro will be unavailable; check server/kokoro_server.py and HF_TOKEN.");
   }
+}
+
+let recoveryScheduled = false;
+function scheduleTextModelRecovery() {
+  if (recoveryScheduled) return;
+  recoveryScheduled = true;
+  const RECHECK_MS = 30000;
+  const tryRecover = async () => {
+    if (getWorkingModel()) return; // recovered via some other path
+    try {
+      const { modelId } = await resolveTextModel(API_KEY, MODEL_CHAIN);
+      console.log(`[Hologram] Text model recovered: ${modelId}`);
+      return; // stop looping
+    } catch {
+      setTimeout(tryRecover, RECHECK_MS);
+    }
+  };
+  setTimeout(tryRecover, RECHECK_MS);
 }
 
 async function start() {
@@ -827,7 +1077,11 @@ if (hasDistBuild) {
 app.use((err, req, res, next) => {
   console.error(`[req] ERROR on ${req.method} ${req.originalUrl}:`, err.stack || err);
   if (res.headersSent) return next(err);
-  res.status(500).json({ error: "Internal server error." });
+  // Structured error code (Feature 18) alongside the human-readable message
+  // — lets a client-side integration branch on `code` without string-matching
+  // `error`, which is the kind of thing an integrating client (or their own
+  // monitoring) will ask for once this stops being a single-operator toy.
+  res.status(500).json({ error: "Internal server error.", code: "internal_error" });
 });
 
 start();

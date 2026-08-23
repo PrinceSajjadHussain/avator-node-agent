@@ -1177,6 +1177,20 @@ export default function App() {
         <div className="grid h-8 place-items-center rounded-xl px-2">
           <span className="font-mono text-[0.5rem] text-ink-faint/50">/</span>
         </div>
+        {/* Admin dashboard — opens /admin (analytics + leads) in a new tab */}
+        <a
+          href="/admin"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Open admin dashboard"
+          title="Admin dashboard"
+          className="grid h-8 w-8 place-items-center rounded-xl text-ink-faint transition-all duration-150 hover:bg-ink/[0.06] hover:text-ink"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <path d="M12 2 4 5v6c0 5 3.4 8.7 8 11 4.6-2.3 8-6 8-11V5l-8-3Z" />
+            <path d="M9 12l2 2 4-4" />
+          </svg>
+        </a>
       </div>
 
       {/* Breathing dot — tap to toggle dock */}

@@ -126,10 +126,18 @@ function safeStreamingPrefix(text: string): string {
   return closedAfter ? text : text.slice(0, openIdx);
 }
 
+// Optional direct-caller API key (Feature 17, server/security.js). Only
+// needed when AERA_API_KEYS is configured server-side — leave
+// VITE_AERA_API_KEY unset for the common no-auth local dev setup and
+// this is a no-op everywhere below.
+const AERA_API_KEY: string | undefined = import.meta.env.VITE_AERA_API_KEY || undefined;
+
 function buildWsUrl(): string {
   const host = window.location.hostname;
   const port = window.location.port || "3001";
-  return `ws://${host}:${port}/ws/chat`;
+  const url = new URL(`ws://${host}:${port}/ws/chat`);
+  if (AERA_API_KEY) url.searchParams.set("apiKey", AERA_API_KEY);
+  return url.toString();
 }
 
 /**
@@ -230,7 +238,11 @@ export function useChat(): UseChatResult {
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            ...(AERA_API_KEY ? { "X-API-Key": AERA_API_KEY } : {}),
+          },
           body: JSON.stringify({
             sessionId: sessionIdRef.current,
             message,

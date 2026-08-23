@@ -56,6 +56,7 @@ export function validateTenantSpec(spec) {
   if (spec.accentColor !== undefined && !HEX_COLOR_RE.test(spec.accentColor)) errors.push("accentColor must be a hex color, e.g. #7c3aed");
   if (spec.logoUrl !== undefined && typeof spec.logoUrl !== "string") errors.push("logoUrl must be a string if provided");
   if (spec.embedKeys !== undefined && !Array.isArray(spec.embedKeys)) errors.push("embedKeys must be an array of strings if provided");
+  if (spec.allowedOrigins !== undefined && !Array.isArray(spec.allowedOrigins)) errors.push("allowedOrigins must be an array of strings if provided");
   if (spec.defaultPersona !== undefined && typeof spec.defaultPersona !== "string") errors.push("defaultPersona must be a string if provided");
   if (spec.defaultVertical !== undefined && typeof spec.defaultVertical !== "string") errors.push("defaultVertical must be a string if provided");
   return errors;
@@ -114,6 +115,12 @@ export function saveTenant(spec) {
     primaryColor: spec.primaryColor || existing?.primaryColor || "#2563eb",
     accentColor: spec.accentColor || existing?.accentColor || "#7c3aed",
     embedKeys: Array.isArray(spec.embedKeys) ? spec.embedKeys.filter((k) => typeof k === "string" && k.trim()) : (existing?.embedKeys || []),
+    // Browser Origins allowed to call the API when authenticated with this
+    // tenant's embed key (CORS allowlist — see server/security.js). Empty
+    // array = no browser-origin restriction beyond the global allowlist.
+    allowedOrigins: Array.isArray(spec.allowedOrigins)
+      ? spec.allowedOrigins.filter((o) => typeof o === "string" && o.trim())
+      : (existing?.allowedOrigins || []),
     // Auto-generated once, kept stable across updates unless explicitly rotated.
     adminToken: existing?.adminToken || spec.adminToken || crypto.randomBytes(24).toString("hex"),
     defaultPersona: typeof spec.defaultPersona === "string" ? spec.defaultPersona : (existing?.defaultPersona || "companion"),
