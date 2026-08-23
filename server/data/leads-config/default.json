@@ -1,0 +1,8 @@
+{
+  "tenantId": "default",
+  "webhookUrl": "",
+  "webhookSecret": "",
+  "minTurns": 2,
+  "enabled": false,
+  "updatedAt": 1787528576024
+}

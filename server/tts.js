@@ -138,6 +138,20 @@ function toRateString(speakingRate) {
   return pct > 0 ? `+${pct}%` : `${pct}%`;
 }
 
+/** Formats a signed Hz delta for SSML `<prosody pitch>`, e.g. 18 -> "+18Hz". */
+function toPitchString(pitchHz) {
+  const hz = typeof pitchHz === "number" && Number.isFinite(pitchHz) ? Math.round(pitchHz) : 0;
+  if (hz === 0) return "+0Hz";
+  return hz > 0 ? `+${hz}Hz` : `${hz}Hz`;
+}
+
+/** Formats a signed percent delta for SSML `<prosody volume>`, e.g. 10 -> "+10%". */
+function toVolumeString(volumePct) {
+  const pct = typeof volumePct === "number" && Number.isFinite(volumePct) ? Math.round(volumePct) : 0;
+  if (pct === 0) return "+0%";
+  return pct > 0 ? `+${pct}%` : `${pct}%`;
+}
+
 /**
  * Builds TalkingHead's `timepoints` array from Edge TTS word boundaries.
  */
@@ -211,7 +225,7 @@ function buildTimepointsFromKokoro(marks, words, wordTimings, audioDurationSec) 
  * provided, the text is analysed for its script and the matching Kokoro
  * voice is used (e.g. Hindi text -> hf_alpha).
  */
-async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks, words) {
+async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks, words, emotionPitchHz) {
   const isMaleVoice = /\b(Guy|Ryan|Asad|Hamed|Alvaro|Madhur|Eric|Liam|Fenrir|Puck|Michael|Onyx|Santa|Adam|Echo|George|Daniel|Fable|Lewis)\b/i.test(voice || "");
   const genderKey = isMaleVoice ? "male" : "female";
   let kokoroVoice;
@@ -253,7 +267,14 @@ async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks
   const exclaimRatio = exclaimCount / wordCount;
   const pauseRatio = pauseCount / wordCount;
   const prosodyNudge = Math.max(-0.08, Math.min(0.08, exclaimRatio * 0.35 - pauseRatio * 0.4));
-  const speed = Math.max(0.6, Math.min(1.6, baseSpeed + prosodyNudge));
+  // Kokoro can't shift pitch directly, but a detected emotion's pitch intent
+  // still correlates with pace (excited/happy read faster, sad reads
+  // slower), so fold a damped slice of the emotion pitch signal into the
+  // same rate nudge rather than dropping emotion prosody entirely on this engine.
+  const emotionNudge = typeof emotionPitchHz === "number" && Number.isFinite(emotionPitchHz)
+    ? Math.max(-0.05, Math.min(0.05, emotionPitchHz / 400))
+    : 0;
+  const speed = Math.max(0.6, Math.min(1.6, baseSpeed + prosodyNudge + emotionNudge));
 
   const result = await kokoro.synthesize(text, kokoroVoice, kokoroLangPrefix, speed);
 
@@ -275,14 +296,16 @@ async function synthesizeWithKokoro(text, voice, langPrefix, speakingRate, marks
  * from the source text are translated into real SSML <emphasis>/<break>
  * tags (see buildProsodySsml) so delivery isn't perfectly flat.
  */
-async function synthesizeWithEdge(text, voice, speakingRate, marks, words) {
+async function synthesizeWithEdge(text, voice, speakingRate, marks, words, pitchHz, volumePct) {
   const rateStr = toRateString(speakingRate);
+  const pitchStr = toPitchString(pitchHz);
+  const volumeStr = toVolumeString(volumePct);
   const innerSsml = words && words.length ? buildProsodySsml(marks || [], words) : null;
   const { audio, boundaries } = await edgeSynthesize(text, {
     voice: voice || "en-US-JennyNeural",
     rate: rateStr,
-    volume: "+0%",
-    pitch: "+0Hz",
+    volume: volumeStr,
+    pitch: pitchStr,
     innerSsml,
   });
   return { audio, boundaries };
@@ -298,6 +321,11 @@ export async function handleTts(req, res) {
   // TalkingHead's built-in speakText() can't send custom body fields, so it's
   // called as /api/tts?engine=... from talkingHeadAvatar.ts — accept both.
   const engine = body.engine || req.query.engine || "auto";
+  // Emotion-driven prosody deltas, sent as query params by the client (see
+  // remoteSpeechOptions() in talkingHeadAvatar.ts) since the TalkingHead
+  // library builds its own request body and doesn't forward custom fields.
+  const emotionPitchHz = req.query.pitchHz !== undefined ? Number(req.query.pitchHz) : 0;
+  const emotionVolumePct = req.query.volumePct !== undefined ? Number(req.query.volumePct) : 0;
 
   if (!ssml.trim()) {
     return res.status(400).json({ error: "input.ssml is required" });
@@ -311,7 +339,7 @@ export async function handleTts(req, res) {
     (languageCode === "ur-PK" ? "ur-PK-AsadNeural" : "en-US-JennyNeural");
 
   console.log(
-    `[tts] request engine=${engine} lang=${languageCode} voice=${requestedVoice || "(auto)"} words=${words.length} kokoroHealthy=${kokoro.isHealthy()}`
+    `[tts] request engine=${engine} lang=${languageCode} voice=${requestedVoice || "(auto)"} words=${words.length} pitchHz=${emotionPitchHz} volumePct=${emotionVolumePct} kokoroHealthy=${kokoro.isHealthy()}`
   );
 
   // --- Try Kokoro first (when engine is "auto" or "kokoro") ---
@@ -324,7 +352,8 @@ export async function handleTts(req, res) {
           langPrefix,
           audioConfig.speakingRate,
           marks,
-          words
+          words,
+          emotionPitchHz
         );
         if (result.audioBase64 && result.audioBase64.length > 0) {
           console.log(`[tts] engine=kokoro OK voice=${result.voice} bytes=${result.audioBase64.length}`);
@@ -354,7 +383,15 @@ export async function handleTts(req, res) {
 
   // --- Edge TTS fallback ---
   try {
-    const { audio, boundaries } = await synthesizeWithEdge(words.join(" "), edgeVoice, audioConfig.speakingRate, marks, words);
+    const { audio, boundaries } = await synthesizeWithEdge(
+      words.join(" "),
+      edgeVoice,
+      audioConfig.speakingRate,
+      marks,
+      words,
+      emotionPitchHz,
+      emotionVolumePct
+    );
     if (!audio.length) {
       console.error("[tts] engine=edge returned no audio");
       return res.status(502).json({ error: "Edge TTS returned no audio" });

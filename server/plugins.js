@@ -345,7 +345,11 @@ async function dispatch(name, args, customPlugins) {
     return { name, result: { error: `Unknown tool: ${name}` } };
   }
 
-  try {
+  // Synchronous tool-call path: the model is waiting on this result, so we
+  // can't use the full retry+backoff+DLQ chain (see webhookDelivery.js) —
+  // but a single fast retry on a transient failure (timeout/network/5xx)
+  // still meaningfully improves reliability without risking a long stall.
+  const attempt = async () => {
     const res = await fetch(plugin.webhookUrl, {
       method: "POST",
       headers: {
@@ -355,6 +359,17 @@ async function dispatch(name, args, customPlugins) {
       body: JSON.stringify({ plugin: name, args }),
       signal: AbortSignal.timeout(10_000),
     });
+    return res;
+  };
+
+  try {
+    let res;
+    try {
+      res = await attempt();
+    } catch (firstErr) {
+      console.warn(`[plugins] webhook "${name}" first attempt failed (${firstErr.message}), retrying once...`);
+      res = await attempt();
+    }
     if (!res.ok) return { name, result: { error: `Webhook HTTP ${res.status}` } };
     let data;
     try { data = await res.json(); } catch { data = { raw: await res.text().catch(() => "") }; }

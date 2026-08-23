@@ -54,3 +54,46 @@ export function detectIntensity(text: string): number {
 export function detectMoodWithIntensity(text: string): { emotion: Emotion; intensity: number } {
   return { emotion: detectMood(text), intensity: detectIntensity(text) };
 }
+
+/**
+ * Emotion-aware prosody: turns a detected mood + its intensity (0..1) into
+ * concrete voice-delivery deltas — a rate multiplier, a pitch shift in Hz,
+ * and a volume shift in percent — so the avatar doesn't just *look*
+ * emotional (via avatarMood/gestures) while sounding perfectly flat. All
+ * deltas scale with intensity so a barely-detected mood only nudges the
+ * voice, while a strongly-felt one is clearly audible.
+ */
+export interface EmotionProsody {
+  /** Multiplied into the base speaking rate, e.g. 1.08 = 8% faster. */
+  rateMult: number;
+  /** Pitch shift in Hz, e.g. +18 = slightly higher voice. */
+  pitchHz: number;
+  /** Volume shift in percent, e.g. +10 = 10% louder. */
+  volumePct: number;
+}
+
+const NEUTRAL_PROSODY: EmotionProsody = { rateMult: 1, pitchHz: 0, volumePct: 0 };
+
+export function emotionProsody(emotion: Emotion, intensity: number): EmotionProsody {
+  const i = Math.max(0, Math.min(1, intensity));
+  switch (emotion) {
+    case "excited":
+      return { rateMult: 1 + 0.1 * i, pitchHz: 26 * i, volumePct: 10 * i };
+    case "happy":
+      return { rateMult: 1 + 0.04 * i, pitchHz: 15 * i, volumePct: 5 * i };
+    case "surprised":
+      return { rateMult: 1 + 0.03 * i, pitchHz: 22 * i, volumePct: 6 * i };
+    case "angry":
+      // Tense delivery: a touch faster and louder, pitch drops rather than
+      // rises — reads as controlled anger, not a shout.
+      return { rateMult: 1 + 0.06 * i, pitchHz: -12 * i, volumePct: 12 * i };
+    case "sad":
+      return { rateMult: 1 - 0.09 * i, pitchHz: -20 * i, volumePct: -8 * i };
+    case "confused":
+      return { rateMult: 1 - 0.05 * i, pitchHz: 4 * i, volumePct: 0 };
+    case "thinking":
+      return { rateMult: 1 - 0.03 * i, pitchHz: 0, volumePct: 0 };
+    default:
+      return NEUTRAL_PROSODY;
+  }
+}

@@ -1026,6 +1026,7 @@ export default function App() {
         suggestions={suggestions}
         onVoiceClick={handleDockVoiceClick}
         isListening={speech.isListening}
+        interimTranscript={speech.interimTranscript}
         heightProgress={dockProgress}
         onHeightChange={setDockProgress}
       />

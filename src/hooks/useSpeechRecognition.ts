@@ -35,6 +35,8 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 export interface UseSpeechRecognitionOptions {
   lang: SttLang;
   onFinalResult: (transcript: string) => void;
+  /** Called on every recognition tick with the current not-yet-final transcript, so the UI can show a live caption as the user talks. Cleared (called with "") on start/end. */
+  onInterimResult?: (transcript: string) => void;
   onStart?: () => void;
   onEnd?: () => void;
   onError?: (message: string) => void;
@@ -43,6 +45,8 @@ export interface UseSpeechRecognitionOptions {
 export interface UseSpeechRecognitionResult {
   isSupported: boolean;
   isListening: boolean;
+  /** Live, not-yet-final transcript of what's currently being said (empty when silent/not listening). */
+  interimTranscript: string;
   start: () => void;
   stop: () => void;
   toggle: () => void;
@@ -50,13 +54,14 @@ export interface UseSpeechRecognitionResult {
 
 /** Wraps Web Speech STT with proper cleanup and live language switching. */
 export function useSpeechRecognition(options: UseSpeechRecognitionOptions): UseSpeechRecognitionResult {
-  const { lang, onFinalResult, onStart, onEnd, onError } = options;
-  const callbacksRef = useRef({ onFinalResult, onStart, onEnd, onError });
-  callbacksRef.current = { onFinalResult, onStart, onEnd, onError };
+  const { lang, onFinalResult, onInterimResult, onStart, onEnd, onError } = options;
+  const callbacksRef = useRef({ onFinalResult, onInterimResult, onStart, onEnd, onError });
+  callbacksRef.current = { onFinalResult, onInterimResult, onStart, onEnd, onError };
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const [isSupported] = useState(() => getSpeechRecognitionCtor() !== null);
   const [isListening, setIsListening] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState("");
 
   useEffect(() => {
     const Ctor = getSpeechRecognitionCtor();
@@ -69,13 +74,21 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions): UseS
 
     recognition.onstart = () => {
       setIsListening(true);
+      setInterimTranscript("");
       callbacksRef.current.onStart?.();
     };
     recognition.onresult = (event) => {
       let transcript = "";
       for (let i = 0; i < event.results.length; i++) transcript += event.results[i][0].transcript;
       const last = event.results[event.results.length - 1];
-      if (last?.isFinal) callbacksRef.current.onFinalResult(transcript.trim());
+      if (last?.isFinal) {
+        setInterimTranscript("");
+        callbacksRef.current.onInterimResult?.("");
+        callbacksRef.current.onFinalResult(transcript.trim());
+      } else {
+        setInterimTranscript(transcript);
+        callbacksRef.current.onInterimResult?.(transcript);
+      }
     };
     recognition.onerror = (event) => {
       setIsListening(false);
@@ -88,6 +101,7 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions): UseS
     };
     recognition.onend = () => {
       setIsListening(false);
+      setInterimTranscript("");
       callbacksRef.current.onEnd?.();
     };
 
@@ -126,5 +140,5 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions): UseS
     else start();
   }, [isListening, start, stop]);
 
-  return { isSupported, isListening, start, stop, toggle };
+  return { isSupported, isListening, interimTranscript, start, stop, toggle };
 }

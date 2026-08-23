@@ -54,6 +54,7 @@ export function logTurn({
   vertical, // string — vertical mode id active for this turn, e.g. "support", "healthcare"
   tenantId, // string — tenant id for this turn, when running multi-tenant (see tenants.js)
   region, // string — best-effort locale region tag, e.g. "US", "FR" (see regionFromAcceptLanguage)
+  persona, // string — resolved persona id for this turn (custom personaId, or built-in persona key), for A/B comparisons
 } = {}) {
   try {
     ensureDir();
@@ -73,6 +74,7 @@ export function logTurn({
       vertical: vertical || "none",
       tenantId: tenantId || null,
       region: region || "unknown",
+      persona: persona || "default",
     };
     fs.appendFileSync(filePath(dayKey(ts)), JSON.stringify(row) + "\n");
   } catch {
@@ -134,6 +136,10 @@ export function getSummary({ days = 14, tenantId } = {}) {
   const byVertical = {};
   const byRegion = {};
   const byChannel = {};
+  // Per-persona raw rows (kept in-memory only for this summary call) so
+  // comparePersonas() below can run real significance tests on them —
+  // not just report side-by-side rates that might differ by chance.
+  const personaRows = {};
 
   for (const day of cutoff) {
     const rows = readDay(day).filter((r) => !tenantId || r.tenantId === tenantId);
@@ -174,6 +180,10 @@ export function getSummary({ days = 14, tenantId } = {}) {
       byRegion[r] = (byRegion[r] || 0) + 1;
       const c = row.channel || "unknown";
       byChannel[c] = (byChannel[c] || 0) + 1;
+
+      const p = row.persona || "default";
+      if (!personaRows[p]) personaRows[p] = [];
+      personaRows[p].push(row);
     }
 
     byDay.push({
@@ -200,6 +210,138 @@ export function getSummary({ days = 14, tenantId } = {}) {
     byVertical,
     byRegion,
     byChannel,
+    byPersona: summarizePersonas(personaRows),
+  };
+}
+
+/** Per-persona rates (turns, error/grounded/flagged rate, avg response time),
+ *  used both for display and as the input to comparePersonas() below. */
+function summarizePersonas(personaRows) {
+  const summary = {};
+  for (const [persona, rows] of Object.entries(personaRows)) {
+    const n = rows.length;
+    const errors = rows.filter((r) => r.error).length;
+    const grounded = rows.filter((r) => r.grounded).length;
+    const flagged = rows.filter((r) => r.flagged).length;
+    const responseTimes = rows.map((r) => r.responseTimeMs).filter((v) => typeof v === "number");
+    summary[persona] = {
+      turns: n,
+      errorRate: n ? +(errors / n).toFixed(4) : 0,
+      groundedRate: n ? +(grounded / n).toFixed(4) : 0,
+      flaggedRate: n ? +(flagged / n).toFixed(4) : 0,
+      avgResponseTimeMs: responseTimes.length
+        ? Math.round(responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length)
+        : null,
+    };
+  }
+  return summary;
+}
+
+/**
+ * Standard normal CDF via the Abramowitz-Stegun erf approximation (good to
+ * ~1e-7), used to turn a z-score into a two-sided p-value without pulling
+ * in a stats dependency for what's fundamentally one small closed-form
+ * calculation.
+ */
+function normalCdf(z) {
+  const t = 1 / (1 + 0.3275911 * Math.abs(z));
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t *
+      Math.exp(-z * z);
+  const erf = z >= 0 ? y : -y;
+  return 0.5 * (1 + erf);
+}
+
+function twoSidedPFromZ(z) {
+  return +(2 * (1 - normalCdf(Math.abs(z)))).toFixed(4);
+}
+
+/**
+ * Two-proportion z-test (pooled variance) — is the difference in a rate
+ * (error rate, grounded rate, flag rate...) between two personas likely
+ * real, or plausibly just noise from a small sample? Returns null when
+ * either sample is too small (<20 turns) for the test to mean anything.
+ */
+function twoProportionZTest(count1, n1, count2, n2) {
+  if (n1 < 20 || n2 < 20) return null;
+  const p1 = count1 / n1;
+  const p2 = count2 / n2;
+  const pooled = (count1 + count2) / (n1 + n2);
+  const se = Math.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2));
+  if (se === 0) return { z: 0, pValue: 1, significant: false, rate1: p1, rate2: p2, diff: p1 - p2 };
+  const z = (p1 - p2) / se;
+  const pValue = twoSidedPFromZ(z);
+  return { z: +z.toFixed(3), pValue, significant: pValue < 0.05, rate1: p1, rate2: p2, diff: +(p1 - p2).toFixed(4) };
+}
+
+/**
+ * Welch's t-test (unequal variances) for comparing mean response time
+ * between two personas — the standard choice when the two groups can have
+ * different sample sizes and different variances, which is the normal case
+ * here (different personas get very different traffic volumes).
+ */
+function welchTTest(sample1, sample2) {
+  if (sample1.length < 20 || sample2.length < 20) return null;
+  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const variance = (xs, m) => xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1);
+  const m1 = mean(sample1);
+  const m2 = mean(sample2);
+  const v1 = variance(sample1, m1);
+  const v2 = variance(sample2, m2);
+  const se = Math.sqrt(v1 / sample1.length + v2 / sample2.length);
+  if (se === 0) return { t: 0, pValue: 1, significant: false, mean1: m1, mean2: m2, diff: m1 - m2 };
+  const t = (m1 - m2) / se;
+  // Welch-Satterthwaite df — only used to note it's an approximation;
+  // the normal approximation to the t-distribution is fine once each
+  // group's n is already gated at >=20 above.
+  const pValue = twoSidedPFromZ(t);
+  return { t: +t.toFixed(3), pValue, significant: pValue < 0.05, mean1: Math.round(m1), mean2: Math.round(m2), diff: Math.round(m1 - m2) };
+}
+
+/**
+ * A/B compares two personas' metrics over the requested window and reports
+ * whether each difference (error rate, grounded rate, flagged rate, avg
+ * response time) is statistically significant (p < 0.05) or could plausibly
+ * just be noise — the missing piece for Feature 9 (A/B persona testing),
+ * which previously only showed side-by-side rates with no significance
+ * signal at all.
+ */
+export function comparePersonas({ personaA, personaB, days = 14, tenantId } = {}) {
+  const allDays = listDays();
+  const cutoff = allDays.slice(-days);
+  const rowsA = [];
+  const rowsB = [];
+  for (const day of cutoff) {
+    for (const row of readDay(day)) {
+      if (tenantId && row.tenantId !== tenantId) continue;
+      const p = row.persona || "default";
+      if (p === personaA) rowsA.push(row);
+      else if (p === personaB) rowsB.push(row);
+    }
+  }
+
+  const errorsA = rowsA.filter((r) => r.error).length;
+  const errorsB = rowsB.filter((r) => r.error).length;
+  const groundedA = rowsA.filter((r) => r.grounded).length;
+  const groundedB = rowsB.filter((r) => r.grounded).length;
+  const flaggedA = rowsA.filter((r) => r.flagged).length;
+  const flaggedB = rowsB.filter((r) => r.flagged).length;
+  const rtA = rowsA.map((r) => r.responseTimeMs).filter((v) => typeof v === "number");
+  const rtB = rowsB.map((r) => r.responseTimeMs).filter((v) => typeof v === "number");
+
+  return {
+    personaA: { id: personaA, turns: rowsA.length },
+    personaB: { id: personaB, turns: rowsB.length },
+    errorRate: twoProportionZTest(errorsA, rowsA.length, errorsB, rowsB.length),
+    groundedRate: twoProportionZTest(groundedA, rowsA.length, groundedB, rowsB.length),
+    flaggedRate: twoProportionZTest(flaggedA, rowsA.length, flaggedB, rowsB.length),
+    responseTimeMs: welchTTest(rtA, rtB),
+    note:
+      rowsA.length < 20 || rowsB.length < 20
+        ? "One or both personas have fewer than 20 turns in this window — too little data for a meaningful significance test yet."
+        : undefined,
   };
 }
 

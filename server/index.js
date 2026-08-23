@@ -11,7 +11,7 @@ import { handleTts, handleKokoroTts } from "./tts.js";
 import { startSidecar, stopSidecar, isHealthy as kokoroHealthy, getLastError as kokoroError } from "./kokoro.js";
 import { loadMemory, renderMemoryBlock, summarizeAndMergeMemory, shouldSummarize, resetTurnCounter, clearMemory } from "./memory.js";
 import { addDocument, listDocuments, removeDocument, clearKnowledge, retrieveContext, renderKnowledgeBlock } from "./knowledge.js";
-import { logTurn, getSummary, pruneOldAnalytics, regionFromAcceptLanguage } from "./analytics.js";
+import { logTurn, getSummary, pruneOldAnalytics, regionFromAcceptLanguage, comparePersonas } from "./analytics.js";
 import { moderateText, screenTurn } from "./moderation.js";
 import { getPolicy, setPolicy, enforceRetention } from "./retention.js";
 import { listCustomPlugins, saveCustomPlugin, deleteCustomPlugin, patchCustomPlugin, validatePluginSpec } from "./plugins.js";
@@ -21,6 +21,10 @@ import { listTenants, getTenant, getTenantByEmbedKey, getTenantByAdminToken, sav
 import { enrollVoiceprint, verifyVoiceprint, hasVoiceprint, deleteVoiceprint, validateFeatureVector, VOICE_FEATURE_DIMS, DEFAULT_VOICE_MATCH_THRESHOLD } from "./voiceBiometrics.js";
 import { corsMiddleware, rateLimit, recordUsage, getUsage, requireApiKey } from "./security.js";
 import { getLeadConfig, saveLeadConfig, validateLeadConfig, sendLeadWebhook, listRecentLeads } from "./leadCapture.js";
+import { listDeadLetters, clearDeadLetters } from "./webhookDelivery.js";
+import { buildExportBundle, signBundle, verifyBundle, appendAuditLog, listAuditLog } from "./transcriptExport.js";
+import { suggestHandoff } from "./personaHandoff.js";
+import { registerSource, registerSitemap, listSources, removeSource, refreshSource, runDueRefreshes } from "./knowledgeSource.js";
 
 // Wrap logTurn once so every existing call site (SSE + WS, all chat paths)
 // automatically feeds the usage ledger too, with zero changes at each call
@@ -102,7 +106,42 @@ app.use(
   })
 );
 
-app.use(express.static(path.join(__dirname, "..", "public")));
+// ─── CDN / edge caching headers (Feature 8) ────────────────────────────────
+// Everything under public/ and dist/ was being served with express.static's
+// bare defaults — no Cache-Control at all beyond a weak ETag, so every CDN
+// or browser cache in front of this server has to revalidate on every
+// request even for a 20MB .glb avatar model that never changes. This sets
+// asset-aware Cache-Control so a real CDN (Cloudflare, Fastly, CloudFront,
+// etc.) in front of the app can actually cache instead of just passing
+// requests through:
+//   • Vite's hashed build output (/assets/*.js, /assets/*.css — the hash
+//     is in the filename) → 1yr immutable, since a content change always
+//     produces a new filename, so there's nothing to revalidate.
+//   • 3D models / textures (.glb/.gltf/.bin + common image formats) →
+//     long max-age with revalidation (ETag) rather than `immutable`,
+//     since these live at stable filenames (mpboy.glb) that DO change in
+//     place when an avatar is updated — a CDN will still cache them, but
+//     revalidates cheaply via a conditional GET instead of a full refetch.
+//   • index.html / any other HTML → no-store, so a new deploy is visible
+//     immediately instead of a client being stuck on a stale SPA shell
+//     cached upstream.
+// Purely response-header logic — doesn't change what's served, so it's
+// safe to add without an actual CDN account; it's what a CDN's origin
+// config would read once one is put in front of this server.
+const HASHED_ASSET_RE = /^\/assets\//; // Vite's default hashed-output dir
+const LONG_CACHE_EXT_RE = /\.(glb|gltf|bin|png|jpe?g|webp|avif|ktx2|basis|woff2?|svg)$/i;
+
+function assetCacheHeaders(req, res) {
+  if (HASHED_ASSET_RE.test(req.path)) {
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  } else if (LONG_CACHE_EXT_RE.test(req.path)) {
+    res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+  } else if (req.path.endsWith(".html") || req.path === "/") {
+    res.setHeader("Cache-Control", "no-store");
+  }
+}
+
+app.use(express.static(path.join(__dirname, "..", "public"), { setHeaders: assetCacheHeaders }));
 
 // ─── Built frontend (production) ──────────────────────────────────────────
 // `npm run build` outputs to dist/. Serving it here (and falling back to its
@@ -114,7 +153,7 @@ const DIST_DIR = path.join(__dirname, "..", "dist");
 const DIST_INDEX = path.join(DIST_DIR, "index.html");
 const hasDistBuild = fs.existsSync(DIST_INDEX);
 if (hasDistBuild) {
-  app.use(express.static(DIST_DIR));
+  app.use(express.static(DIST_DIR, { setHeaders: assetCacheHeaders }));
 }
 
 // ─── Request logging ──────────────────────────────────────────────────────
@@ -186,6 +225,7 @@ const SAFE_REFUSAL_TEXT = "I can't help with that.";
 const MEMORY_DIR = path.join(__dirname, "data", "memory");
 const KNOWLEDGE_DIR = path.join(__dirname, "data", "knowledge");
 const RETENTION_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000; // every 6 hours
+const KNOWLEDGE_REFRESH_SWEEP_INTERVAL_MS = 30 * 60 * 1000; // every 30 minutes
 
 function runRetentionSweep() {
   try {
@@ -439,6 +479,57 @@ app.delete("/api/knowledge/:deviceId", (req, res) => {
   res.json({ ok: true });
 });
 
+// ─── Auto-refreshing knowledge sources (Feature 15) ────────────────────────
+// Registers a URL (or every URL in a sitemap.xml) as a live source that
+// gets periodically re-fetched and re-ingested into the device's knowledge
+// base — see server/knowledgeSource.js. Same deviceId-scoping pattern as
+// the manual knowledge routes above.
+app.post("/api/knowledge/:deviceId/sources", async (req, res) => {
+  const tenant = resolveRequestTenant(req);
+  const scopedDeviceId = scopedId(tenant?.id, req.params.deviceId);
+  const { url, sitemapUrl, refreshMs } = req.body || {};
+  try {
+    if (sitemapUrl) {
+      const result = await registerSitemap(scopedDeviceId, sitemapUrl, { refreshMs });
+      return res.json({ ok: true, ...result });
+    }
+    if (url) {
+      const source = registerSource(scopedDeviceId, { url, refreshMs });
+      // Kick off the first fetch immediately rather than waiting for the
+      // next periodic sweep, so registering a source shows results right away.
+      refreshSource(scopedDeviceId, source.id, API_KEY).catch((err) =>
+        console.warn(`[knowledgeSource] initial fetch failed for ${url}:`, err.message || err)
+      );
+      return res.json({ ok: true, source });
+    }
+    return res.status(400).json({ error: "Provide either url or sitemapUrl." });
+  } catch (err) {
+    res.status(400).json({ error: err.message || "Failed to register source." });
+  }
+});
+
+app.get("/api/knowledge/:deviceId/sources", (req, res) => {
+  const tenant = resolveRequestTenant(req);
+  res.json({ sources: listSources(scopedId(tenant?.id, req.params.deviceId)) });
+});
+
+app.post("/api/knowledge/:deviceId/sources/:sourceId/refresh", async (req, res) => {
+  const tenant = resolveRequestTenant(req);
+  const scopedDeviceId = scopedId(tenant?.id, req.params.deviceId);
+  try {
+    const result = await refreshSource(scopedDeviceId, req.params.sourceId, API_KEY);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message || "Failed to refresh source." });
+  }
+});
+
+app.delete("/api/knowledge/:deviceId/sources/:sourceId", (req, res) => {
+  const tenant = resolveRequestTenant(req);
+  const removed = removeSource(scopedId(tenant?.id, req.params.deviceId), req.params.sourceId);
+  res.json({ ok: removed });
+});
+
 // ─── API key auth (Feature 17) ─────────────────────────────────────────────
 // No-op unless AERA_API_KEYS is set. Exempts callers that already present a
 // valid embed key (the embed widget's own auth), so registered tenant
@@ -487,7 +578,7 @@ app.post("/api/chat", apiKeyGate, async (req, res) => {
     logTurnWithUsage({
       sessionId, deviceId, channel: "sse", responseTimeMs: 0, grounded: false, error: false,
       messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
-      tenantId,
+      tenantId, persona: personaId || persona,
     }, req);
     return;
   }
@@ -532,7 +623,13 @@ app.post("/api/chat", apiKeyGate, async (req, res) => {
     session.history.push({ role: "user", text: message });
     session.history.push({ role: "model", text });
 
-    res.write(`data: ${JSON.stringify({ done: true, text, mood, suggestions, sources: knowledgeContext?.sources || [], toolCalls })}\n\n`);
+    const handoff = suggestHandoff({
+      currentPersonaId: personaId || persona,
+      userMessage: message,
+      availablePersonas: [...Object.keys(PERSONAS), ...listCustomPersonas().map((p) => p.id)],
+    });
+
+    res.write(`data: ${JSON.stringify({ done: true, text, mood, suggestions, sources: knowledgeContext?.sources || [], toolCalls, handoff })}\n\n`);
     res.end();
 
     const screened = screenTurn({ userText: message, modelText: text });
@@ -548,7 +645,7 @@ app.post("/api/chat", apiKeyGate, async (req, res) => {
       flaggedCategories: screened.flaggedCategories,
       piiFound: screened.piiFound,
       vertical: getVertical(vertical).id,
-      tenantId,
+      tenantId, persona: personaId || persona,
     }, req);
 
     // Periodic long-term memory update — fire-and-forget so it never
@@ -582,7 +679,7 @@ app.post("/api/chat", apiKeyGate, async (req, res) => {
       grounded: false,
       error: true,
       messageLength: message.length,
-      tenantId,
+      tenantId, persona: personaId || persona,
     }, req);
   }
 });
@@ -712,6 +809,27 @@ app.get("/api/admin/analytics", (req, res) => {
   res.json(getSummary({ days, tenantId: tenant ? tenant.id : undefined }));
 });
 
+// ─── A/B persona significance testing (Feature 9) ──────────────────────────
+// getSummary() above already breaks metrics out `byPersona`; this endpoint
+// answers the actual question an A/B test needs answered — is persona A's
+// better-looking error/grounded/flagged rate or response time a real effect,
+// or just noise from a small sample — via a two-proportion z-test (rates)
+// and Welch's t-test (response time), both gated to require >=20 turns per
+// side before claiming significance.
+app.get("/api/admin/analytics/compare-personas", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token." });
+  }
+  const { personaA, personaB } = req.query;
+  if (!personaA || !personaB) {
+    return res.status(400).json({ error: "personaA and personaB query params are required." });
+  }
+  const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 14));
+  res.json(comparePersonas({ personaA, personaB, days, tenantId: tenant ? tenant.id : undefined }));
+});
+
 // ─── Usage / billing metering (Feature 15) ─────────────────────────────────
 // The minimal ledger a metered-billing integration (Stripe usage records,
 // invoicing, plan-limit enforcement) reads from: "how much did this tenant
@@ -764,6 +882,91 @@ app.get("/api/leads", (req, res) => {
   const tenantId = tenant ? tenant.id : req.query.tenantId;
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
   res.json({ leads: listRecentLeads(tenantId, limit) });
+});
+
+// ─── Webhook dead-letter queue (Feature 8) ─────────────────────────────────
+// Any outbound webhook (lead capture today; custom plugins in future) that
+// exhausted its retries lands here instead of silently vanishing. Same
+// admin-token gating as the rest of the operator-facing endpoints above.
+app.get("/api/admin/webhook-dlq", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const namespace = tenant ? tenant.id : req.query.tenantId || "default";
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+  res.json({ entries: listDeadLetters(namespace, limit) });
+});
+
+app.delete("/api/admin/webhook-dlq", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const namespace = tenant ? tenant.id : req.query.tenantId || "default";
+  res.json({ cleared: clearDeadLetters(namespace) });
+});
+
+// ─── Signed, compliance-grade transcript export (Feature 9) ───────────────
+// The client-side exporter (src/lib/exportTranscript.ts) can already render
+// Markdown/PDF, but that file is built entirely in the browser from
+// in-memory state a user could edit first — fine for "save my chat", not
+// good enough for "prove what the bot said" in a support/legal dispute.
+// This endpoint takes the same history the client already has, has the
+// *server* sign it (client never sees the secret), and logs an audit trail
+// entry independent of the exported file itself. Open to any caller (a
+// user exporting their own conversation isn't an admin action) — but every
+// export is recorded, and /api/admin/transcript-audit lets an operator see
+// the full history of exports.
+app.post("/api/transcript/export", (req, res) => {
+  const tenant = resolveRequestTenant(req);
+  const { sessionId, deviceId, persona, history, exportedBy } = req.body || {};
+  if (!Array.isArray(history) || history.length === 0) {
+    return res.status(400).json({ error: "history must be a non-empty array.", code: "invalid_history" });
+  }
+  const bundle = buildExportBundle({
+    tenantId: tenant ? tenant.id : undefined,
+    sessionId,
+    deviceId,
+    persona,
+    history,
+    exportedBy,
+  });
+  const signed = signBundle(bundle);
+  appendAuditLog({
+    tenantId: tenant ? tenant.id : undefined,
+    exportId: signed.exportId,
+    sessionId: signed.sessionId,
+    deviceId: signed.deviceId,
+    exportedBy: signed.exportedBy,
+    turnCount: signed.turnCount,
+  });
+  res.json(signed);
+});
+
+// Lets anyone holding a signed bundle (support, legal, the client itself)
+// confirm it's exactly what this server exported and hasn't been edited
+// since — no admin token required, since verification only needs the
+// bundle you already have, not access to anyone else's data.
+app.post("/api/transcript/verify", (req, res) => {
+  const result = verifyBundle(req.body);
+  res.json(result);
+});
+
+// Operator-facing: every export this tenant has ever produced, independent
+// of whether the exported file itself still exists. Same admin-token
+// gating as the rest of the operator-facing endpoints above.
+app.get("/api/admin/transcript-audit", (req, res) => {
+  const token = req.query.token || req.headers["x-admin-token"];
+  const tenant = getTenantByAdminToken(token);
+  if (!tenant && ADMIN_TOKEN && token !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Invalid or missing admin token.", code: "unauthorized" });
+  }
+  const tenantId = tenant ? tenant.id : req.query.tenantId;
+  const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 200));
+  res.json({ entries: listAuditLog(tenantId, limit) });
 });
 
 // ─── WebSocket server for real-time chat ─────────────────────────────────────
@@ -850,7 +1053,7 @@ wss.on("connection", (ws, wsUpgradeReq) => {
       logTurnWithUsage({
         sessionId, deviceId, channel: "ws", responseTimeMs: 0, grounded: false, error: false,
         messageLength: message.length, flagged: true, flaggedCategories: inputModeration.categories, piiFound: [],
-        tenantId,
+        tenantId, persona: personaId || persona,
       }, wsUpgradeReq);
       return;
     }
@@ -886,8 +1089,14 @@ wss.on("connection", (ws, wsUpgradeReq) => {
       session.history.push({ role: "user", text: message });
       session.history.push({ role: "model", text });
 
+      const handoff = suggestHandoff({
+        currentPersonaId: personaId || persona,
+        userMessage: message,
+        availablePersonas: [...Object.keys(PERSONAS), ...listCustomPersonas().map((p) => p.id)],
+      });
+
       if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ type: "done", text, mood, suggestions, sources: knowledgeContext?.sources || [] }));
+        ws.send(JSON.stringify({ type: "done", text, mood, suggestions, sources: knowledgeContext?.sources || [], handoff }));
       }
 
       const screened = screenTurn({ userText: message, modelText: text });
@@ -903,7 +1112,7 @@ wss.on("connection", (ws, wsUpgradeReq) => {
         flaggedCategories: screened.flaggedCategories,
         piiFound: screened.piiFound,
         vertical: getVertical(vertical).id,
-        tenantId,
+        tenantId, persona: personaId || persona,
       }, wsUpgradeReq);
 
       if (deviceId && shouldSummarize(sessionId)) {
@@ -932,7 +1141,7 @@ wss.on("connection", (ws, wsUpgradeReq) => {
         grounded: false,
         error: true,
         messageLength: message.length,
-        tenantId,
+        tenantId, persona: personaId || persona,
       }, wsUpgradeReq);
     }
   });
@@ -1039,6 +1248,14 @@ async function start() {
     pruneOldAnalytics();
     runRetentionSweep();
     setInterval(runRetentionSweep, RETENTION_SWEEP_INTERVAL_MS);
+    // Auto-refresh knowledge sources (Feature 15) — checks every 30min,
+    // but each source only actually re-fetches once its own refreshMs has
+    // elapsed (default 24h, min 15min), so this interval is just the
+    // sweep granularity, not the per-source refresh rate.
+    runDueRefreshes(API_KEY).catch((err) => console.warn("[knowledgeSource] initial sweep failed:", err.message || err));
+    setInterval(() => {
+      runDueRefreshes(API_KEY).catch((err) => console.warn("[knowledgeSource] sweep failed:", err.message || err));
+    }, KNOWLEDGE_REFRESH_SWEEP_INTERVAL_MS);
   });
 }
 
@@ -1067,6 +1284,7 @@ process.on("uncaughtException", (err) => {
 if (hasDistBuild) {
   app.get(/^(?!\/api\/).*/, (req, res, next) => {
     if (req.method !== "GET") return next();
+    res.setHeader("Cache-Control", "no-store");
     res.sendFile(DIST_INDEX);
   });
 }

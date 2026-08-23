@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { AvatarAppearance, AvatarGender, AvatarHandle, AvatarPreset, Emotion, SpeechStreamHandle, SttLang } from "../types";
 import { DEFAULT_APPEARANCE, isValidGlbUrl, voiceGender } from "../types";
-import { detectMood, detectMoodWithIntensity } from "./mood";
+import { detectMood, detectMoodWithIntensity, emotionProsody } from "./mood";
 import { probeTts, resolveTtsVoice } from "./remoteTts";
 import type { VoiceEngine } from "../types";
 
@@ -109,6 +109,7 @@ const VISEME_CYCLE = [
 
 const URDU_ARABIC_SCRIPT_RE = /[\u0600-\u06FF]/;
 const DEVANAGARI_SCRIPT_RE = /[\u0900-\u097F]/;
+// Full vocabulary TalkingHead's playGesture() understands (see its README).
 const GESTURES = ["handup", "index", "ok", "thumbup", "side", "shrug"];
 /** Subtler gestures used for the frequent idle micro-accent (never the
  *  bigger hand gestures above — those stay on their own, sparser timer so
@@ -156,7 +157,36 @@ function pickVoice(lang: SttLang, gender?: AvatarGender | null): SpeechSynthesis
   return voices.find((v) => v.default) || voices[0];
 }
 
+/**
+ * Conversational-intent gesture cues — distinct from (and checked before)
+ * the emotion-based fallback below. Emotion answers "how does the reply
+ * feel"; this answers "what is the reply *doing*" (greeting, agreeing,
+ * declining, enumerating, offering a suggestion...), which is a real,
+ * separate signal a human speaker's hands respond to regardless of mood.
+ * Ordered most-specific-first so e.g. "no, that's not right" doesn't fall
+ * through to a generic negative-emotion gesture instead of thumbdown.
+ */
+const GREETING_RE = /^\s*(hi|hello|hey|greetings|assalam|namaste|salaam)\b/i;
+const FAREWELL_RE = /\b(goodbye|bye|see you|take care|farewell|khuda hafiz)\b/i;
+const AGREEMENT_RE = /\b(yes|yeah|yep|sure|absolutely|definitely|agreed|correct|exactly|of course|zaroor)\b/i;
+const DISAGREEMENT_RE = /\b(no,|nope|never|not really|i don'?t think so|incorrect|that'?s wrong|can'?t agree)\b/i;
+const ENUMERATION_RE = /\b(first(ly)?|second(ly)?|third(ly)?|one[,:]|two[,:]|next,|finally,|to start|another (thing|point))\b/i;
+const SUGGESTION_RE = /\b(i suggest|how about|consider|you (could|might|should)|what if|try (this|doing))\b/i;
+const APOLOGY_RE = /\b(sorry|apolog|my (bad|mistake))\b/i;
+
+function detectIntentGesture(text: string): string | null {
+  if (GREETING_RE.test(text) || FAREWELL_RE.test(text)) return "handup"; // wave-like
+  if (DISAGREEMENT_RE.test(text)) return "thumbdown";
+  if (ENUMERATION_RE.test(text)) return "index";
+  if (AGREEMENT_RE.test(text)) return "ok";
+  if (SUGGESTION_RE.test(text)) return "handup";
+  if (APOLOGY_RE.test(text)) return "shrug";
+  return null;
+}
+
 function pickGesture(text: string, emotion?: Emotion | null): string {
+  const intentGesture = detectIntentGesture(text);
+  if (intentGesture) return intentGesture;
   if (emotion === "confused") return "shrug";
   if (emotion === "excited" || emotion === "happy") return "thumbup";
   if (/\?/.test(text)) return "shrug";
@@ -449,7 +479,13 @@ export async function createRealAvatar(
     });
   }
 
-  function remoteSpeechOptions(text: string, lang: SttLang, mood: Emotion | null | undefined, rate?: number) {
+  function remoteSpeechOptions(
+    text: string,
+    lang: SttLang,
+    mood: Emotion | null | undefined,
+    rate?: number,
+    intensity?: number
+  ) {
     const prefs = getPrefs();
     const gender = prefs.gender ?? prefs.avatar?.gender ?? null;
     // TalkingHead's speakText() builds its own request body and has no way to
@@ -458,17 +494,25 @@ export async function createRealAvatar(
     // utterance — otherwise the server always falls back to its own default
     // ("auto" → try Kokoro first) and the Settings toggle has no effect.
     const engine = prefs.voiceEngine && prefs.voiceEngine !== "browser" ? prefs.voiceEngine : "auto";
+    // Same trick for emotion-driven prosody: the detected mood's pitch/volume
+    // deltas ride on the endpoint URL as query params (pitchHz/volumePct) so
+    // the server can apply them without having to reverse-engineer how the
+    // TalkingHead library maps ttsPitch/ttsVolume into its request body.
+    const resolvedEmotion = mood ?? detectMood(text);
+    const resolvedIntensity = intensity ?? (mood ? 1 : detectMoodWithIntensity(text).intensity);
+    const prosody = emotionProsody(resolvedEmotion, resolvedIntensity);
     console.log(`[aera:voice] remoteSpeechOptions: routing to engine="${engine}" (prefs.voiceEngine="${prefs.voiceEngine}") via /api/tts?engine=${engine}`);
     try {
-      (head as unknown as { ttsEndpoint?: string }).ttsEndpoint = `/api/tts?engine=${engine}`;
+      (head as unknown as { ttsEndpoint?: string }).ttsEndpoint =
+        `/api/tts?engine=${engine}&pitchHz=${Math.round(prosody.pitchHz)}&volumePct=${Math.round(prosody.volumePct)}`;
     } catch {
       /* library internals may change; endpoint just stays on its default */
     }
     return {
       ttsLang: lang,
       ttsVoice: resolveTtsVoice(lang, gender, prefs.voiceEngine),
-      ttsRate: rate ?? prefs.rate ?? 1.02,
-      avatarMood: MOOD_BY_EMOTION[mood ?? detectMood(text)] ?? "neutral",
+      ttsRate: (rate ?? prefs.rate ?? 1.02) * prosody.rateMult,
+      avatarMood: MOOD_BY_EMOTION[resolvedEmotion] ?? "neutral",
       avatarMute: false,
     };
   }
@@ -816,7 +860,7 @@ export async function createRealAvatar(
         try {
           setEmotion(mood, moodIntensity);
           audioInFlight = true;
-          head.speakText?.(chunk, remoteSpeechOptions(chunk, lang, mood));
+          head.speakText?.(chunk, remoteSpeechOptions(chunk, lang, mood, undefined, moodIntensity));
           const watchFlight = window.setInterval(() => {
             if (head.isAudioPlaying === true || head.isSpeaking === true || (head.audioPlaylist?.length ?? 0) > 0) {
               audioInFlight = false;
@@ -1039,7 +1083,7 @@ export async function createRealAvatar(
         // mic would open while the voice is still talking (echo loop).
         let audioInFlight = false;
         try {
-          head.speakText?.(text, remoteSpeechOptions(text, effectiveLang, mood, opts.rate));
+          head.speakText?.(text, remoteSpeechOptions(text, effectiveLang, mood, opts.rate, moodIntensity));
           audioInFlight = true;
           const watchFlight = window.setInterval(() => {
             if (head.isAudioPlaying === true || head.isSpeaking === true || (head.audioPlaylist?.length ?? 0) > 0) {

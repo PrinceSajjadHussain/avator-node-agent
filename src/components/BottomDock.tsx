@@ -10,6 +10,8 @@ interface BottomDockProps {
   suggestions: string[];
   onVoiceClick: () => void;
   isListening: boolean;
+  /** Live, not-yet-final speech-to-text transcript, shown as a caption while listening. */
+  interimTranscript?: string;
   heightProgress: number;
   onHeightChange: (h: number) => void;
 }
@@ -60,6 +62,7 @@ export function BottomDock({
   suggestions,
   onVoiceClick,
   isListening,
+  interimTranscript,
   heightProgress,
   onHeightChange,
 }: BottomDockProps) {
@@ -331,6 +334,17 @@ export function BottomDock({
         </div>
       )}
 
+      {isListening && interimTranscript?.trim() && (
+        <div className="px-4 pb-1">
+          <div
+            className="truncate rounded-full px-4 py-1.5 text-sm italic text-ink-faint"
+            style={{ background: "var(--aera-border)", border: "1px solid var(--aera-glass-border)" }}
+            aria-live="polite"
+          >
+            {interimTranscript}
+          </div>
+        </div>
+      )}
       <div className="flex shrink-0 items-center gap-2 px-4 py-3" style={{ borderTop: "1px solid var(--aera-border)" }}>
         <input
           ref={inputRef}

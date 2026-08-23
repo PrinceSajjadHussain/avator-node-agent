@@ -37,6 +37,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { deliverWebhook } from "./webhookDelivery.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_DIR = path.join(__dirname, "data", "leads-config");
@@ -139,17 +140,15 @@ export async function sendLeadWebhook({ tenantId, sessionId, deviceId, vertical,
   }
 
   try {
-    const res = await fetch(config.webhookUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.webhookSecret ? { "X-Aera-Secret": config.webhookSecret } : {}),
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10_000),
+    const result = await deliverWebhook({
+      url: config.webhookUrl,
+      payload,
+      secret: config.webhookSecret,
+      namespace: tenantId || "default",
+      kind: "lead",
     });
-    appendLeadLog(tenantId, payload, res.ok);
-    return { sent: res.ok, status: res.status };
+    appendLeadLog(tenantId, payload, result.delivered);
+    return { sent: result.delivered, status: result.status, attempts: result.attempts, reason: result.delivered ? undefined : "webhook_error", message: result.error };
   } catch (err) {
     appendLeadLog(tenantId, payload, false);
     return { sent: false, reason: "webhook_error", message: err?.message || String(err) };
